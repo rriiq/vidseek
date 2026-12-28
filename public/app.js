@@ -64,11 +64,9 @@
   var theaterTitle = $('#theater-title');
   var theaterSrc = $('#theater-src');
   var theaterMeta = $('#theater-meta');
-  var theaterOpen = $('#theater-open');
   var theaterQuality = $('#theater-quality');
   var theaterPrev = $('#theater-prev');
   var theaterNext = $('#theater-next');
-  var theaterCopy = $('#theater-copy');
 
   var playerNative = $('#player-native');
   var theaterVideo = $('#theater-video');
@@ -78,11 +76,10 @@
   var qualityOptions = $('#quality-options');
   var qualityTip = $('#quality-tip');
 
-  var btnBili = $('#btn-bili');
-  var biliAccountText = $('#bili-account-text');
-  var biliAvatar = $('#bili-avatar');
-  var biliUserIco = $('#bili-user-ico');
-  var biliLoginEl = $('#bili-login');
+  var btnAdmin = $('#btn-admin');
+  var adminEl = $('#admin');
+  var adminTabs = adminEl.querySelectorAll('.admin-tabs [data-tab]');
+  var adminSections = adminEl.querySelectorAll('[data-panel]');
   var qrBox = $('#qr-box');
   var qrCode = $('#qr-code');
   var qrMask = $('#qr-mask');
@@ -91,8 +88,15 @@
   var qrRefresh = $('#qr-refresh');
   var biliLogoutBtn = $('#bili-logout');
   var loginUser = $('#login-user');
+  var passwordManagedNotice = $('#password-managed-notice');
+  var passwordChangeBox = $('#password-change-box');
+  var oldPwInput = $('#old-pw-input');
+  var newPwInput = $('#new-pw-input');
+  var pwSaveBtn = $('#pw-save-btn');
+  var pwStatus = $('#pw-status');
+  var btnRevoke = $('#btn-revoke');
+  var auditList = $('#audit-list');
 
-  var settingsEl = $('#settings');
   var keyInput = $('#yt-key-input');
   var keyStatus = $('#yt-key-status');
   var keySaveBtn = $('#yt-key-save');
@@ -665,36 +669,13 @@
     }
   }
 
-  /* ---------- B站账号与扫码登录 ---------- */
+  /* ---------- 管理员后台：账号与安全 ---------- */
+
+  var adminTab = 'accounts';
 
   function setBiliState(b) {
     biliState = { loggedIn: Boolean(b && b.loggedIn), user: (b && b.user) || null };
-    renderBiliAccount();
-  }
-
-  function renderBiliAccount() {
-    var u = biliState.user || {};
-    if (biliState.loggedIn) {
-      btnBili.classList.add('logged-in');
-      btnBili.title = '已登录 B站：' + (u.uname || '') + '（点击管理）';
-      biliAccountText.textContent = u.uname || '已登录 B站';
-      if (u.face) {
-        biliAvatar.src = u.face;
-        biliAvatar.hidden = false;
-        biliUserIco.hidden = true;
-      } else {
-        biliAvatar.hidden = true;
-        biliAvatar.removeAttribute('src');
-        biliUserIco.hidden = false;
-      }
-    } else {
-      btnBili.classList.remove('logged-in');
-      btnBili.title = '登录 B站账号，在站内观看 1080P 高清画质';
-      biliAccountText.textContent = 'B站登录';
-      biliAvatar.hidden = true;
-      biliAvatar.removeAttribute('src');
-      biliUserIco.hidden = false;
-    }
+    renderAdminBili();
   }
 
   function setQrStatus(text, cls) {
@@ -714,7 +695,7 @@
     qr.key = '';
   }
 
-  function renderBiliLoginModal() {
+  function renderAdminBili() {
     var logged = biliState.loggedIn;
     qrBox.hidden = logged;
     loginUser.hidden = !logged;
@@ -745,15 +726,31 @@
     }
   }
 
-  function openBiliLogin() {
-    renderBiliLoginModal();
-    openModal(biliLoginEl);
-    if (!biliState.loggedIn) startQr();
+  function switchAdminTab(tab) {
+    if (tab !== 'accounts' && tab !== 'youtube' && tab !== 'audit') tab = 'accounts';
+    adminTab = tab;
+    Array.prototype.forEach.call(adminTabs, function (b) {
+      var active = b.getAttribute('data-tab') === tab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    Array.prototype.forEach.call(adminSections, function (s) {
+      s.hidden = s.getAttribute('data-panel') !== tab;
+    });
+    if (tab !== 'accounts') stopQrPolling();
+    else if (adminEl.classList.contains('open') && !biliState.loggedIn) startQr();
+    if (tab === 'audit') loadAudit();
   }
 
-  function closeBiliLogin() {
+  function openAdmin(tab) {
+    renderAdminBili();
+    switchAdminTab(tab || 'accounts');
+    openModal(adminEl);
+  }
+
+  function closeAdmin() {
     stopQrPolling();
-    closeModal(biliLoginEl);
+    closeModal(adminEl);
     if (biliState.loggedIn && theaterEl.classList.contains('open') && player.item && player.item.source === 'bilibili' && player.mode === 'embed') {
       fillTheater();
     }
@@ -795,7 +792,7 @@
   }
 
   function pollQr(seq) {
-    if (seq !== qr.seq || !qr.key || !biliLoginEl.classList.contains('open')) return;
+    if (seq !== qr.seq || !qr.key || !adminEl.classList.contains('open') || adminTab !== 'accounts') return;
     apiJson('/api/bili/qr/poll?key=' + encodeURIComponent(qr.key), { headers: { Accept: 'application/json' } })
       .then(function (r) {
         if (seq !== qr.seq) return;
@@ -806,7 +803,7 @@
         if (d.status === 'confirmed') {
           stopQrPolling();
           setBiliState({ loggedIn: true, user: d.user });
-          renderBiliLoginModal();
+          renderAdminBili();
           setQrStatus('登录成功，欢迎 ' + ((d.user && d.user.uname) || '') + '！', 'ok');
           toast('B站账号登录成功');
           if (theaterEl.classList.contains('open') && player.item && player.item.source === 'bilibili') fillTheater();
@@ -847,8 +844,8 @@
       }
       setBiliState({ loggedIn: false, user: null });
       toast('已退出 B站登录');
-      renderBiliLoginModal();
-      startQr();
+      renderAdminBili();
+      if (adminTab === 'accounts') startQr();
     }).catch(function (err) {
       toast((err && err.message) || '退出登录失败');
     }).then(function () {
@@ -856,10 +853,98 @@
     });
   }
 
+  function setPwStatus(text, cls) {
+    pwStatus.textContent = text || '';
+    pwStatus.className = 'key-status' + (cls ? ' ' + cls : '');
+  }
+
+  function changePassword() {
+    var oldPw = oldPwInput.value;
+    var newPw = newPwInput.value;
+    if (!oldPw) { setPwStatus('请输入当前访问密码', 'err'); oldPwInput.focus(); return; }
+    if (newPw.length < 8) { setPwStatus('新密码至少需要 8 个字符', 'err'); newPwInput.focus(); return; }
+    pwSaveBtn.disabled = true;
+    setPwStatus('正在更新…', 'info');
+    apiJson('/api/auth/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ oldPassword: oldPw, newPassword: newPw })
+    }).then(function (r) {
+      if (!r.res.ok || (r.data && r.data.error)) {
+        throw new Error((r.data && r.data.error && r.data.error.message) || '修改密码失败');
+      }
+      oldPwInput.value = '';
+      newPwInput.value = '';
+      setPwStatus('密码已更新，其他设备的登录已注销', 'ok');
+      toast('访问密码已更新');
+      setBiliState({ loggedIn: false, user: null });
+      renderAdminBili();
+    }).catch(function (err) {
+      setPwStatus((err && err.message) || '修改密码失败', 'err');
+    }).then(function () {
+      pwSaveBtn.disabled = false;
+    });
+  }
+
+  function revokeOtherSessions() {
+    if (!window.confirm('将注销其他所有设备的访问会话，并需要重新扫码登录 B站。确定继续？')) return;
+    btnRevoke.disabled = true;
+    apiJson('/api/auth/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: '{}'
+    }).then(function (r) {
+      if (!r.res.ok || (r.data && r.data.error)) {
+        throw new Error((r.data && r.data.error && r.data.error.message) || '操作失败');
+      }
+      toast('已注销其他设备登录');
+      setBiliState({ loggedIn: false, user: null });
+      renderAdminBili();
+    }).catch(function (err) {
+      toast((err && err.message) || '操作失败');
+    }).then(function () {
+      btnRevoke.disabled = false;
+    });
+  }
+
+  function loadAudit() {
+    apiJson('/api/admin/audit', { headers: { Accept: 'application/json' } })
+      .then(function (r) {
+        if (!r.res.ok || !r.data || !Array.isArray(r.data.events)) return;
+        auditList.replaceChildren();
+        var events = r.data.events;
+        if (!events.length) {
+          var empty = document.createElement('p');
+          empty.className = 'admin-note';
+          empty.textContent = '暂无安全日志';
+          auditList.appendChild(empty);
+          return;
+        }
+        events.forEach(function (ev) {
+          var row = document.createElement('div');
+          row.className = 'audit-row';
+          var time = document.createElement('span');
+          time.className = 'audit-time';
+          try { time.textContent = new Date(ev.at).toLocaleString('zh-CN', { hour12: false }); } catch (e) { time.textContent = ev.at || ''; }
+          var label = document.createElement('span');
+          label.className = 'audit-event';
+          label.textContent = ev.event || '';
+          var ip = document.createElement('span');
+          ip.className = 'audit-ip';
+          ip.textContent = ev.ip || '';
+          row.appendChild(time);
+          row.appendChild(label);
+          row.appendChild(ip);
+          auditList.appendChild(row);
+        });
+      })
+      .catch(function () { /* ignore */ });
+  }
+
   /* ---------- 播放器 ---------- */
 
   function setQualityHint(html) { theaterQuality.innerHTML = html; }
-  function biliLoginButtonHtml() { return '<button type="button" class="link-btn" data-action="bili-login">扫码登录 B站</button>'; }
+  function biliLoginButtonHtml() { return '<button type="button" class="link-btn" data-action="admin-bili">在管理员后台扫码登录</button>'; }
 
   function showPlayerStatus(text, withSpinner) {
     playerStatusText.textContent = text || '';
@@ -1052,7 +1137,7 @@
         setBiliState({ loggedIn: false, user: null });
         teardownPlayer();
         showEmbed(item, '<strong>B站登录已失效：</strong>请 ' + biliLoginButtonHtml() + ' 后，在站内播放 1080P 高清画质。');
-        openBiliLogin();
+        openAdmin('accounts');
         return;
       }
       handlePlayError(seq, err);
@@ -1116,8 +1201,6 @@
       theaterMeta.appendChild(dt);
     }
 
-    theaterOpen.href = item.url;
-
     if (item.source === 'bilibili') {
       if (biliState.loggedIn) {
         startNativePlay(item);
@@ -1125,7 +1208,7 @@
         showEmbed(item, '<strong>站内 1080P 高清：</strong>请 ' + biliLoginButtonHtml() + '（扫码确认），无需跳转 B站即可在站内播放高清画质。未登录时使用官方嵌入播放器。');
       }
     } else {
-      showEmbed(item, '<strong>高清画质：</strong>播放器会使用你浏览器中的 YouTube 登录状态，<strong>登录后点播放器右下角齿轮即可选择 1080P / 4K</strong>。若视频禁止嵌入或无法播放，请点「在原站打开」。<a href="https://www.youtube.com/" target="_blank" rel="noopener">打开 YouTube ↗</a>');
+      showEmbed(item, '<strong>高清画质：</strong>播放器会使用你浏览器中的 YouTube 登录状态，<strong>登录后点播放器右下角齿轮即可选择 1080P / 4K</strong>。');
     }
 
     var multi = theater.list.length > 1;
@@ -1145,45 +1228,19 @@
     closeModal(theaterEl);
   }
 
-  function copyLink() {
-    var item = theater.list[theater.index];
-    if (!item) return;
-    var done = function () { toast('视频链接已复制'); };
-    var fallback = function () {
-      try {
-        var ta = document.createElement('textarea');
-        ta.value = item.url;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-        done();
-      } catch (e) {
-        toast('复制失败，请手动复制');
-      }
-    };
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(item.url).then(done, fallback);
-    } else {
-      fallback();
-    }
-  }
-
-  /* ---------- 设置 ---------- */
+  /* ---------- YouTube API Key 设置 ---------- */
 
   function setKeyStatus(text, type) {
     keyStatus.textContent = text || '';
     keyStatus.className = 'key-status' + (type ? ' ' + type : '');
   }
 
-  function openSettings() {
+  function openYtSettings() {
     var saved = getYtKey();
     keyInput.value = saved;
     keyInput.type = 'password';
     setKeyStatus(saved ? '已保存一个 Key（仅存于本浏览器）' : '', saved ? 'info' : '');
-    openModal(settingsEl);
+    openAdmin('youtube');
   }
 
   function applyKeyChange() {
@@ -1263,15 +1320,19 @@
       if (btn) retrySource(btn.getAttribute('data-retry'));
     });
 
-    $('#btn-settings').addEventListener('click', openSettings);
-    $('#notice-config-key').addEventListener('click', openSettings);
-    btnBili.addEventListener('click', openBiliLogin);
+    btnAdmin.addEventListener('click', function () { openAdmin('accounts'); });
+    $('#notice-config-key').addEventListener('click', openYtSettings);
+    Array.prototype.forEach.call(adminTabs, function (b) {
+      b.addEventListener('click', function () { switchAdminTab(b.getAttribute('data-tab')); });
+    });
     qrRefresh.addEventListener('click', startQr);
     qrMask.addEventListener('click', startQr);
     biliLogoutBtn.addEventListener('click', doBiliLogout);
+    pwSaveBtn.addEventListener('click', changePassword);
+    btnRevoke.addEventListener('click', revokeOtherSessions);
     theaterQuality.addEventListener('click', function (e) {
       var btn = e.target.closest('[data-action]');
-      if (btn && btn.getAttribute('data-action') === 'bili-login') openBiliLogin();
+      if (btn && btn.getAttribute('data-action') === 'admin-bili') openAdmin('accounts');
     });
 
     keySaveBtn.addEventListener('click', saveKey);
@@ -1290,29 +1351,26 @@
 
     theaterPrev.addEventListener('click', function () { stepTheater(-1); });
     theaterNext.addEventListener('click', function () { stepTheater(1); });
-    theaterCopy.addEventListener('click', copyLink);
 
     document.querySelectorAll('[data-close]').forEach(function (el) {
       el.addEventListener('click', function () {
         var modal = el.closest('.modal');
         if (modal === theaterEl) closeTheater();
-        else if (modal === biliLoginEl) closeBiliLogin();
+        else if (modal === adminEl) closeAdmin();
         else if (modal) closeModal(modal);
       });
     });
 
     document.addEventListener('keydown', function (e) {
       var theaterOpen = theaterEl.classList.contains('open');
-      var settingsOpen = settingsEl.classList.contains('open');
-      var biliLoginOpen = biliLoginEl.classList.contains('open');
+      var adminOpen = adminEl.classList.contains('open');
 
       if (e.key === 'Escape') {
-        if (biliLoginOpen) closeBiliLogin();
+        if (adminOpen) closeAdmin();
         else if (theaterOpen) closeTheater();
-        else if (settingsOpen) closeModal(settingsEl);
         return;
       }
-      if (theaterOpen && !biliLoginOpen && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (theaterOpen && !adminOpen && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.altKey && !e.ctrlKey && !e.metaKey) {
         if (theater.list.length > 1) {
           e.preventDefault();
           stepTheater(e.key === 'ArrowLeft' ? -1 : 1);
@@ -1320,7 +1378,7 @@
         return;
       }
       var tag = (document.activeElement && document.activeElement.tagName) || '';
-      if (e.key === '/' && !theaterOpen && !settingsOpen && !biliLoginOpen && tag !== 'INPUT' && tag !== 'TEXTAREA') {
+      if (e.key === '/' && !theaterOpen && !adminOpen && tag !== 'INPUT' && tag !== 'TEXTAREA') {
         e.preventDefault();
         searchInput.focus();
         searchInput.select();
@@ -1342,6 +1400,9 @@
           return;
         }
         setBiliState(r.data.bili || {});
+        var managed = Boolean(r.data.passwordManagedByEnv);
+        passwordManagedNotice.hidden = !managed;
+        passwordChangeBox.hidden = managed;
       })
       .catch(function () { /* ignore */ });
   }
@@ -1364,7 +1425,7 @@
     renderSegmented();
     renderChips();
     bindEvents();
-    renderBiliAccount();
+    renderAdminBili();
     loadAuthStatus();
 
     if (initQ) {

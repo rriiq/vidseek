@@ -1,11 +1,13 @@
-# VidSeek · B站 & YouTube 双站视频搜索（v2 私人版）
+# VidSeek · B站 & YouTube 双站视频搜索（v2.1 私人版）
 
-一次输入同时搜索 **Bilibili** 和 **YouTube**。整站仅限本人凭访问密码访问；B站扫码登录后，**直接在站内播放 1080P 高清 DASH 流，无需跳转 B站**；YouTube 使用官方嵌入播放器，登录浏览器中的 YouTube 账号即可解锁高清。
+一次输入同时搜索 **Bilibili** 和 **YouTube**。整站仅限本人凭访问密码访问；在 **管理员后台** 扫码登录 B站后，**直接在站内播放 1080P 高清 DASH 流，无需跳转 B站**；YouTube 搜索使用 API Key，播放使用官方嵌入播放器（高清由浏览器中的 Google 登录态决定）。
 
 - 零第三方运行时依赖，纯 Node.js（>= 18），适合 512MB 内存的免费主机
 - 自带本地 vendor：`dash.js 4.7.4`、`qrcode-generator 1.4.4`（均为静态文件，离线可用）
-- 访问密码 + HMAC 签名会话 Cookie + 安全响应头 + 限速 + 同源校验
+- 管理员后台：B站扫码登录、YouTube API Key、访问密码修改、注销其他设备、安全日志
+- 访问密码 + HMAC 签名会话 Cookie（绑定浏览器指纹）+ 安全响应头 + 限速 + 同源校验 + 审计日志
 - B站登录凭据使用 AES-256-GCM 加密保存在服务器 `data/` 目录，仅用于获取你自己的视频播放地址
+- 播放器已移除「在原站打开」与「复制链接」按钮
 
 ## 目录结构
 
@@ -50,11 +52,12 @@ PORT=8080 SITE_PASSWORD=你的密码 node server.js
 
 | 能力 | 实现方式 |
 | --- | --- |
-| 访问控制 | 未登录访问任意页面均 302 到 `/login.html`；所有 `/api/*`（除 health/auth/status/login）要求签名 Cookie `vs_sid`（HttpOnly、SameSite=Lax、HTTPS 下 Secure、30 天有效）；密码错误 5 次锁定 15 分钟 |
-| 安全加固 | CSP（`script-src 'self'`、`connect-src 'self'`、`frame-ancestors 'none'` 等）、HSTS（HTTPS）、X-Frame-Options DENY、nosniff、Referrer-Policy、Permissions-Policy、COOP/CORP、请求体大小限制、POST 同源校验、分级限速、路径穿越防护 |
+| 访问控制 | 未登录访问任意页面均 302 到 `/login.html`；所有 `/api/*`（除 health/auth/status/login）要求签名 Cookie `vs_sid`（HttpOnly、SameSite=Lax、HTTPS 下 Secure、30 天有效、绑定浏览器 UA 指纹）；密码错误 5 次锁定 15 分钟 |
+| 安全加固 | CSP（`script-src 'self'`、`connect-src 'self'`、`frame-ancestors 'none'` 等）、HSTS（HTTPS）、X-Frame-Options DENY、nosniff、Referrer-Policy、Permissions-Policy、COOP/CORP、请求体大小限制、POST 同源校验、分级限速、路径穿越防护、审计日志 `data/audit.jsonl` |
+| 管理员后台 | 右上角「管理员后台」：账号与安全（B站扫码登录/退出、修改访问密码、注销其他设备）、YouTube 设置（API Key）、安全日志（最近 30 条登录与敏感操作） |
 | Bilibili 搜索 | 服务端代理 `api.bilibili.com/x/web-interface/search/type`，自动获取匿名 `buvid3` 并在 412 风控时刷新重试，结果缓存 3 分钟 |
-| YouTube 搜索 | 服务端代理官方 `YouTube Data API v3`（`search.list` + `videos.list`），Key 由前端请求头 `x-yt-key` 传入或环境变量提供 |
-| B站扫码登录 | 站内弹层展示二维码（`passport-login/web/qrcode/generate`），每 2 秒轮询确认状态；成功后提取 `SESSDATA` 等 Cookie，AES-256-GCM 加密落盘到 `data/bili.enc` |
+| YouTube 搜索 | 服务端代理官方 `YouTube Data API v3`（`search.list` + `videos.list`），Key 由前端请求头 `x-yt-key` 传入或环境变量提供（在后台「YouTube 设置」中填写，仅存浏览器 localStorage） |
+| B站扫码登录 | 管理员后台展示二维码（`passport-login/web/qrcode/generate`），每 2 秒轮询确认状态；成功后提取 `SESSDATA` 等 Cookie，AES-256-GCM 加密落盘到 `data/bili.enc` |
 | B站站内高清播放 | `x/web-interface/view` + `x/player/playurl`（DASH/fMP4）→ 服务端生成单 Representation 的 MPD（`SegmentBase` + `sidx` 解析）→ 前端 dash.js 播放，音视频流经同源代理转发且支持 Range 拖动；可在播放器下方切换清晰度 |
 | YouTube 播放 | `youtube.com/embed` 官方嵌入，使用浏览器中已登录的 YouTube 账号权限 |
 | 分页 | 「加载更多」：B站按页翻页，YouTube 按 `nextPageToken` 翻页 |
@@ -91,5 +94,6 @@ DeployVera 通过 Git 仓库部署（免费套餐：1 个应用 / 0.5 vCPU / 512
 ## 说明与边界
 
 - 视频内容、版权归 Bilibili / YouTube 及创作者所有，本站仅供个人合法观看，不下载、不转码、不缓存视频内容（流代理仅实时转发）。
-- B站登录凭据仅加密保存在服务器本地，不上传第三方；请勿在公共设备上使用。
+- B站登录凭据仅加密保存在服务器本地，不上传第三方；请勿在公共设备上使用。使用完毕可在管理员后台点「退出 B站登录」。
+- YouTube 嵌入播放器只认浏览器中的 Google 登录态，无法通过服务器后台 OAuth 注入；因此 YouTube 高清播放仍需浏览器中保持 Google 登录，但不会跳转离开本站。YouTube 官方不提供 OAuth 令牌传给嵌入播放器的接口。
 - Bilibili 搜索、扫码登录和播放走的是其网页端公开接口，请勿高频请求或用于自动化抓取。

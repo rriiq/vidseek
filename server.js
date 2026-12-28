@@ -279,10 +279,61 @@ function clearLoginFails(ip) {
   loginFails.delete(ip);
 }
 
+/* ------------------------------- 安全审计日志 ------------------------------- */
+
+function audit(req, event, detail) {
+  try {
+    const line =
+      JSON.stringify({
+        at: new Date().toISOString(),
+        ip: clientIp(req),
+        event,
+        ...(detail || {}),
+      }) + '\n';
+    const file = path.join(DATA_DIR, 'audit.jsonl');
+    fs.appendFileSync(file, line, { mode: 0o600 });
+    // 控制体积，最多保留约 500 条
+    try {
+      const stat = fs.statSync(file);
+      if (stat.size > 256 * 1024) {
+        const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+        fs.writeFileSync(file, lines.slice(-500).join('\n') + '\n', { mode: 0o600 });
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  } catch (e) {
+    console.error('[audit] 写入失败：', e.message);
+  }
+}
+
+function readAudit(limit = 30) {
+  try {
+    const lines = fs.readFileSync(path.join(DATA_DIR, 'audit.jsonl'), 'utf8')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return lines
+      .slice(-limit)
+      .reverse()
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch (_) {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  } catch (_) {
+    return [];
+  }
+}
+
 /* ------------------------------- 访问密码与会话 ------------------------------- */
 
 let passwordVerifier = null; // { type:'sha256', hash } | { type:'scrypt', salt, hash }
 let sessionSecret = '';
+let passwordManagedByEnv = false;
 
 function generatePassword() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -302,6 +353,7 @@ function initAuth() {
   const envSecret = String(process.env.SESSION_SECRET || '').trim();
 
   if (envPw) {
+    passwordManagedByEnv = true;
     passwordVerifier = { type: 'sha256', hash: sha256('vidseek-pw:' + envPw) };
     sessionSecret = sha256('vidseek-sess:' + (envSecret || envPw));
     console.log('[auth] 使用环境变量 SITE_PASSWORD 作为访问密码');
@@ -363,16 +415,24 @@ function verifyPassword(pw) {
   }
 }
 
-function signSession(ttlMs) {
+function uaHash(req) {
+  return sha256('vidseek-ua:' + String((req && req.headers && req.headers['user-agent']) || '')).slice(0, 16);
+}
+
+function signSession(ttlMs, req) {
   const payload = Buffer.from(
-    JSON.stringify({ exp: Date.now() + ttlMs, r: crypto.randomBytes(8).toString('hex') }),
+    JSON.stringify({
+      exp: Date.now() + ttlMs,
+      r: crypto.randomBytes(8).toString('hex'),
+      ua: req ? uaHash(req) : '',
+    }),
     'utf8'
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url');
   return payload + '.' + sig;
 }
 
-function verifySession(token) {
+function verifySession(token, req) {
   if (!token || typeof token !== 'string' || token.length > 300) return false;
   const i = token.indexOf('.');
   if (i <= 0) return false;
@@ -384,7 +444,10 @@ function verifySession(token) {
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
   try {
     const j = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    return Boolean(j && typeof j.exp === 'number' && j.exp > Date.now());
+    if (!j || typeof j.exp !== 'number' || j.exp <= Date.now()) return false;
+    // 会话与浏览器 UA 绑定，Cookie 被复制到其他设备/浏览器时自动失效
+    if (j.ua && req && j.ua !== uaHash(req)) return false;
+    return true;
   } catch (_) {
     return false;
   }
@@ -392,7 +455,40 @@ function verifySession(token) {
 
 function isAuthed(req) {
   const cookies = parseCookies(req);
-  return verifySession(cookies[COOKIE_NAME]);
+  return verifySession(cookies[COOKIE_NAME], req);
+}
+
+// 轮换会话密钥（使所有旧会话 Cookie 失效），同时用新密钥重新加密 B站登录态
+function rotateSessionKey() {
+  const oldBili = biliSession.cookies && biliSession.cookies.SESSDATA ? { ...biliSession } : null;
+  sessionSecret = crypto.randomBytes(32).toString('hex');
+  if (oldBili) {
+    // biliEncKey 基于 sessionSecret，用新密钥重新落盘
+    try {
+      fs.unlinkSync(biliFilePath());
+    } catch (_) {
+      /* ignore */
+    }
+    biliSession = oldBili;
+    saveBiliSession();
+  }
+  try {
+    const authFile = path.join(DATA_DIR, 'auth.json');
+    if (!passwordManagedByEnv) {
+      let saved = null;
+      try {
+        saved = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+      } catch (_) {
+        /* ignore */
+      }
+      if (saved) {
+        saved.sessionSecret = sessionSecret;
+        fs.writeFileSync(authFile, JSON.stringify(saved, null, 2), { mode: 0o600 });
+      }
+    }
+  } catch (e) {
+    console.error('[auth] 更新 auth.json 失败：', e.message);
+  }
 }
 
 function sessionCookie(req, token, maxAgeSec) {
@@ -591,6 +687,7 @@ function biliPublicState() {
   return {
     loggedIn: Boolean(biliSession.cookies && biliSession.cookies.SESSDATA),
     user: biliSession.user || null,
+    savedAt: biliSession.savedAt || 0,
   };
 }
 
@@ -1433,7 +1530,11 @@ async function handleApi(req, res, url, ip) {
 
   if (pathname === '/api/auth/status') {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
-    return sendJson(req, res, 200, { authed: isAuthed(req), bili: biliPublicState() });
+    return sendJson(req, res, 200, {
+      authed: isAuthed(req),
+      bili: biliPublicState(),
+      passwordManagedByEnv,
+    });
   }
 
   if (pathname === '/api/auth/login') {
@@ -1453,6 +1554,7 @@ async function handleApi(req, res, url, ip) {
     if (!pw || pw.length > 200 || !verifyPassword(pw)) {
       await sleep(350);
       const f = recordLoginFail(ip);
+      audit(req, 'auth.login_failed', { locked: Boolean(f.lockedUntil && f.lockedUntil > Date.now()) });
       if (f.lockedUntil && f.lockedUntil > Date.now()) {
         throw new HttpError(429, 'LOGIN_LOCKED', '密码错误次数过多，请 15 分钟后再试', {
           'Retry-After': String(Math.ceil(FAIL_LOCK / 1000)),
@@ -1463,7 +1565,8 @@ async function handleApi(req, res, url, ip) {
     }
 
     clearLoginFails(ip);
-    const token = signSession(AUTH_TTL_MS);
+    audit(req, 'auth.login_success');
+    const token = signSession(AUTH_TTL_MS, req);
     return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, token, Math.floor(AUTH_TTL_MS / 1000)) });
   }
 
@@ -1493,7 +1596,61 @@ async function handleApi(req, res, url, ip) {
 
   if (pathname === '/api/auth/logout') {
     if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    audit(req, 'auth.logout');
     return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, '', 0) });
+  }
+
+  if (pathname === '/api/admin/audit') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    return sendJson(req, res, 200, { events: readAudit(30) });
+  }
+
+  if (pathname === '/api/auth/revoke') {
+    if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    rotateSessionKey();
+    audit(req, 'auth.revoke_other_sessions');
+    const token = signSession(AUTH_TTL_MS, req);
+    return sendJson(req, res, 200, { ok: true, bili: biliPublicState() }, { 'Set-Cookie': sessionCookie(req, token, Math.floor(AUTH_TTL_MS / 1000)) });
+  }
+
+  if (pathname === '/api/auth/password') {
+    if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    if (passwordManagedByEnv) {
+      throw new HttpError(403, 'PASSWORD_MANAGED_BY_ENV', '当前访问密码由部署平台环境变量 SITE_PASSWORD 管理，请到平台修改后重新部署');
+    }
+    rateLimit('password', ip, 5, 15 * 60 * 1000);
+    const body = await readJson(req, 2048);
+    const oldPw = String(body.oldPassword || '');
+    const newPw = String(body.newPassword || '');
+    if (!verifyPassword(oldPw)) {
+      await sleep(350);
+      audit(req, 'auth.password_change_failed');
+      throw new HttpError(401, 'BAD_PASSWORD', '当前访问密码不正确');
+    }
+    if (newPw.length < 8 || newPw.length > 128) {
+      throw new HttpError(400, 'WEAK_PASSWORD', '新密码长度需在 8 ~ 128 个字符之间');
+    }
+    if (newPw === oldPw) throw new HttpError(400, 'SAME_PASSWORD', '新密码不能与当前密码相同');
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(newPw, salt, 32).toString('hex');
+    passwordVerifier = { type: 'scrypt', salt, hash };
+    // 先轮换会话密钥（同时用新密钥重新加密 B站登录态），再写入新的密码校验信息
+    rotateSessionKey();
+    try {
+      fs.writeFileSync(
+        path.join(DATA_DIR, 'auth.json'),
+        JSON.stringify({ salt, hash, sessionSecret, updatedAt: new Date().toISOString() }, null, 2),
+        { mode: 0o600 }
+      );
+    } catch (e) {
+      console.error('[auth] 保存新密码失败：', e.message);
+      throw new HttpError(500, 'SAVE_FAILED', '保存新密码失败，请检查数据目录权限');
+    }
+    clearLoginFails(ip);
+    audit(req, 'auth.password_changed');
+    const token = signSession(AUTH_TTL_MS, req);
+    return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, token, Math.floor(AUTH_TTL_MS / 1000)) });
   }
 
   if (pathname === '/api/search') {
@@ -1520,6 +1677,7 @@ async function handleApi(req, res, url, ip) {
     if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
     rateLimit('bili-qr', ip, 12, 60 * 1000);
     const data = await biliQrStart();
+    audit(req, 'bili.qr_started');
     return sendJson(req, res, 200, data);
   }
 
@@ -1528,11 +1686,15 @@ async function handleApi(req, res, url, ip) {
     rateLimit('bili-poll', ip, 120, 60 * 1000);
     const key = String(url.searchParams.get('key') || '');
     const data = await biliQrPoll(key);
+    if (data.status === 'confirmed') {
+      audit(req, 'bili.login_success', { mid: data.user && data.user.mid });
+    }
     return sendJson(req, res, 200, data);
   }
 
   if (pathname === '/api/bili/logout') {
     if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    audit(req, 'bili.logout');
     clearBiliSession();
     return sendJson(req, res, 200, { ok: true });
   }
@@ -1739,6 +1901,7 @@ module.exports = {
   playSessions,
   setBiliSession: (s) => { biliSession = s; },
   biliPublicState,
+  readAudit,
 };
 
 if (require.main === module) start();

@@ -7,7 +7,7 @@
   <meta name="description" content="VidSeek：同时搜索 B站 与 YouTube 的视频。B站扫码登录后在站内直接播放 1080P 高清画质，YouTube 使用官方播放器。" />
   <title>VidSeek · B站 &amp; YouTube 视频搜索</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="styles.css?v=3" />
+  <link rel="stylesheet" href="styles.css?v=4" />
 </head>
 <body>
 
@@ -23,14 +23,9 @@
       </span>
     </a>
     <div class="topbar-actions">
-      <button id="btn-bili" class="ghost-btn bili-account" type="button" title="登录 B站账号，在站内观看 1080P 高清画质">
-        <img id="bili-avatar" class="bili-avatar" alt="" hidden referrerpolicy="no-referrer" />
-        <span class="ico" id="bili-user-ico" data-icon="user"></span>
-        <span id="bili-account-text">B站登录</span>
-      </button>
-      <button id="btn-settings" class="ghost-btn" type="button" title="设置 YouTube API Key">
-        <span class="ico" data-icon="sliders"></span>
-        <span>设置</span>
+      <button id="btn-admin" class="ghost-btn" type="button" title="管理员后台：账号登录、访问密码与安全日志">
+        <span class="ico" data-icon="shield"></span>
+        <span>管理员后台</span>
       </button>
     </div>
   </header>
@@ -169,89 +164,114 @@
 
       <div class="theater-info">
         <div class="theater-meta" id="theater-meta"></div>
-        <div class="theater-links">
-          <a class="btn-ghost sm" id="theater-open" href="#" target="_blank" rel="noopener">
-            <span>在原站打开</span><span class="ico" data-icon="external"></span>
-          </a>
-          <button type="button" class="btn-ghost sm" id="theater-copy">
-            <span class="ico" data-icon="copy"></span><span>复制链接</span>
-          </button>
-        </div>
       </div>
 
       <p class="quality-hint" id="theater-quality"></p>
     </div>
   </div>
 
-  <!-- 设置弹层 -->
-  <div class="modal settings" id="settings" aria-hidden="true">
+  <!-- 管理员后台 -->
+  <div class="modal admin" id="admin" aria-hidden="true">
     <div class="modal-backdrop" data-close></div>
-    <div class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="admin-panel" role="dialog" aria-modal="true" aria-labelledby="admin-title">
       <div class="settings-head">
-        <h3 id="settings-title"><span class="ico" data-icon="key"></span>YouTube 搜索设置</h3>
+        <h3 id="admin-title"><span class="ico" data-icon="shield"></span>管理员后台</h3>
         <button type="button" class="icon-btn" data-close title="关闭（Esc）" aria-label="关闭">
           <span class="ico" data-icon="close"></span>
         </button>
       </div>
 
-      <div class="settings-body">
-        <p class="settings-lead">YouTube 搜索使用官方 <strong>YouTube Data API v3</strong>。你只需要一个自己的免费 API Key，它只保存在本浏览器的 localStorage 中，并随搜索请求转发给 Google，本站服务器不会存储。</p>
-
-        <label class="field-label" for="yt-key-input">YouTube API Key</label>
-        <div class="key-row">
-          <input id="yt-key-input" type="password" placeholder="AIza…" autocomplete="off" spellcheck="false" />
-          <button type="button" class="icon-btn" id="yt-key-toggle" title="显示 / 隐藏" aria-label="显示或隐藏 Key">
-            <span class="ico" data-icon="eye"></span>
-          </button>
-        </div>
-        <div class="key-actions">
-          <button type="button" class="btn-primary sm" id="yt-key-save">保存</button>
-          <button type="button" class="btn-ghost sm" id="yt-key-test">测试连接</button>
-          <button type="button" class="btn-ghost sm danger" id="yt-key-clear">清除</button>
-          <span class="key-status" id="yt-key-status" role="status"></span>
-        </div>
-
-        <div class="steps">
-          <h4>三步获取免费 Key（约 2 分钟）</h4>
-          <ol>
-            <li>打开 <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">Google Cloud 控制台 → YouTube Data API v3</a>，点击「启用」。</li>
-            <li>打开 <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">凭据页面</a> →「创建凭据」→「API 密钥」，复制生成的 Key。</li>
-            <li>把 Key 粘贴到上面的输入框并保存。如果给 Key 设置了「网站来源限制」，请把本站域名加入允许列表。</li>
-          </ol>
-          <p class="steps-note">免费配额为每天 10,000 单位：一次搜索约消耗 101 单位，约可搜索 99 次/天，个人使用完全足够。</p>
-        </div>
+      <div class="admin-tabs" role="tablist" aria-label="后台栏目">
+        <button type="button" role="tab" data-tab="accounts" class="active" aria-selected="true">账号与安全</button>
+        <button type="button" role="tab" data-tab="youtube" aria-selected="false">YouTube 设置</button>
+        <button type="button" role="tab" data-tab="audit" aria-selected="false">安全日志</button>
       </div>
-    </div>
-  </div>
 
-  <!-- B站扫码登录弹层 -->
-  <div class="modal bili-login" id="bili-login" aria-hidden="true">
-    <div class="modal-backdrop" data-close></div>
-    <div class="login-panel" role="dialog" aria-modal="true" aria-labelledby="bili-login-title">
-      <div class="settings-head">
-        <h3 id="bili-login-title"><span class="ico" data-icon="user"></span>B站扫码登录</h3>
-        <button type="button" class="icon-btn" data-close title="关闭（Esc）" aria-label="关闭">
-          <span class="ico" data-icon="close"></span>
-        </button>
-      </div>
-      <div class="login-body">
-        <div class="qr-box" id="qr-box">
-          <div class="qr-code" id="qr-code" aria-label="B站登录二维码"></div>
-          <button type="button" class="qr-mask" id="qr-mask" hidden>
-            <span id="qr-mask-text"></span>
-          </button>
-        </div>
-        <div class="login-user" id="login-user" hidden></div>
-        <p class="qr-status" id="qr-status" role="status">正在获取二维码…</p>
-        <p class="login-note">使用 <strong>哔哩哔哩手机客户端</strong> 扫码并在手机上确认登录。登录凭据仅加密保存在本站服务器，用于在站内获取你自己的高清视频流。</p>
-        <div class="login-actions">
-          <button type="button" class="btn-ghost sm" id="qr-refresh">
-            <span class="ico" data-icon="refresh"></span><span>刷新二维码</span>
-          </button>
-          <button type="button" class="btn-ghost sm danger" id="bili-logout" hidden>
-            <span class="ico" data-icon="logout"></span><span>退出 B站登录</span>
-          </button>
-        </div>
+      <div class="admin-body">
+        <!-- 账号与安全 -->
+        <section class="admin-section" data-panel="accounts">
+          <h4 class="admin-h4">B站账号登录（站内 1080P 高清）</h4>
+          <p class="admin-note">在后台扫码登录后，B站视频直接在站内播放 DASH 高清流；登录凭据经 AES-256-GCM 加密保存在服务器，不会返回给浏览器。</p>
+
+          <div class="login-user" id="login-user" hidden></div>
+          <div class="qr-box" id="qr-box" hidden>
+            <div class="qr-code" id="qr-code" aria-label="B站登录二维码"></div>
+            <button type="button" class="qr-mask" id="qr-mask" hidden><span id="qr-mask-text"></span></button>
+          </div>
+          <p class="qr-status" id="qr-status" role="status"></p>
+          <p class="login-note">使用 <strong>哔哩哔哩手机客户端</strong> 扫码并在手机上确认登录。</p>
+          <div class="login-actions">
+            <button type="button" class="btn-ghost sm" id="qr-refresh" hidden>
+              <span class="ico" data-icon="refresh"></span><span>刷新二维码</span>
+            </button>
+            <button type="button" class="btn-ghost sm danger" id="bili-logout" hidden>
+              <span class="ico" data-icon="logout"></span><span>退出 B站登录</span>
+            </button>
+          </div>
+
+          <div class="admin-divider"></div>
+          <h4 class="admin-h4">账户安全加固</h4>
+          <ul class="security-list">
+            <li><span class="ico" data-icon="shield"></span>整站访问密码保护、签名会话 Cookie（HttpOnly / SameSite=Lax / HTTPS Secure / 绑定浏览器指纹）</li>
+            <li><span class="ico" data-icon="shield"></span>密码连续输错 5 次锁定 15 分钟、接口分级限速、POST 同源校验、CSP 等安全响应头</li>
+            <li><span class="ico" data-icon="shield"></span>B站登录凭据加密落盘，登录失效自动清除，所有登录与敏感操作记入安全日志</li>
+          </ul>
+
+          <div id="password-managed-notice" class="admin-notice" hidden>
+            访问密码由部署平台环境变量 <code>SITE_PASSWORD</code> 管理。如需修改，请在 DeployVera「环境变量」中修改后重新部署。
+          </div>
+          <div id="password-change-box">
+            <label class="field-label" for="old-pw-input">修改访问密码</label>
+            <div class="pw-row">
+              <input id="old-pw-input" type="password" placeholder="当前密码" autocomplete="current-password" maxlength="200" />
+              <input id="new-pw-input" type="password" placeholder="新密码（至少 8 位）" autocomplete="new-password" maxlength="128" />
+              <button type="button" class="btn-primary sm" id="pw-save-btn">更新密码</button>
+            </div>
+            <p class="key-status" id="pw-status" role="status"></p>
+          </div>
+
+          <div class="admin-actions">
+            <button type="button" class="btn-ghost sm" id="btn-revoke">
+              <span class="ico" data-icon="logout"></span><span>注销其他设备登录</span>
+            </button>
+            <span class="admin-actions-tip">修改密码或注销其他设备后，需要重新扫码登录 B站</span>
+          </div>
+        </section>
+
+        <!-- YouTube 设置 -->
+        <section class="admin-section" data-panel="youtube" hidden>
+          <p class="settings-lead">YouTube 搜索使用官方 <strong>YouTube Data API v3</strong>。你只需要一个自己的免费 API Key，它只保存在本浏览器的 localStorage 中，并随搜索请求转发给 Google，本站服务器不会存储。</p>
+
+          <label class="field-label" for="yt-key-input">YouTube API Key</label>
+          <div class="key-row">
+            <input id="yt-key-input" type="password" placeholder="AIza…" autocomplete="off" spellcheck="false" />
+            <button type="button" class="icon-btn" id="yt-key-toggle" title="显示 / 隐藏" aria-label="显示或隐藏 Key">
+              <span class="ico" data-icon="eye"></span>
+            </button>
+          </div>
+          <div class="key-actions">
+            <button type="button" class="btn-primary sm" id="yt-key-save">保存</button>
+            <button type="button" class="btn-ghost sm" id="yt-key-test">测试连接</button>
+            <button type="button" class="btn-ghost sm danger" id="yt-key-clear">清除</button>
+            <span class="key-status" id="yt-key-status" role="status"></span>
+          </div>
+
+          <div class="steps">
+            <h4>三步获取免费 Key（约 2 分钟）</h4>
+            <ol>
+              <li>打开 <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">Google Cloud 控制台 → YouTube Data API v3</a>，点击「启用」。</li>
+              <li>打开 <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">凭据页面</a> →「创建凭据」→「API 密钥」，复制生成的 Key。</li>
+              <li>把 Key 粘贴到上面的输入框并保存。如果给 Key 设置了「网站来源限制」，请把本站域名加入允许列表。</li>
+            </ol>
+            <p class="steps-note">免费配额为每天 10,000 单位：一次搜索约消耗 101 单位，约可搜索 99 次/天，个人使用完全足够。YouTube 播放使用官方嵌入播放器，高清画质由浏览器中的 Google 登录态决定。</p>
+          </div>
+        </section>
+
+        <!-- 安全日志 -->
+        <section class="admin-section" data-panel="audit" hidden>
+          <p class="admin-note">记录最近 30 条登录与敏感操作（仅记录时间、IP 与事件类型，不记录密码、Cookie 或 API Key）。</p>
+          <div class="audit-list" id="audit-list"></div>
+        </section>
       </div>
     </div>
   </div>
@@ -260,6 +280,6 @@
 
   <script src="vendor/dash.all.min.js" defer></script>
   <script src="vendor/qrcode.js" defer></script>
-  <script src="app.js?v=3" defer></script>
+  <script src="app.js?v=4" defer></script>
 </body>
 </html>
