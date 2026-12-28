@@ -875,9 +875,9 @@
       }
       oldPwInput.value = '';
       newPwInput.value = '';
-      setPwStatus('密码已更新，其他设备的登录已注销', 'ok');
+      setPwStatus('密码已更新，其他设备的登录已注销，请重新扫码登录 B站', 'ok');
       toast('访问密码已更新');
-      setBiliState({ loggedIn: false, user: null });
+      setBiliState((r.data && r.data.bili) || { loggedIn: false, user: null });
       renderAdminBili();
     }).catch(function (err) {
       setPwStatus((err && err.message) || '修改密码失败', 'err');
@@ -887,7 +887,7 @@
   }
 
   function revokeOtherSessions() {
-    if (!window.confirm('将注销其他所有设备的访问会话，并需要重新扫码登录 B站。确定继续？')) return;
+    if (!window.confirm('将轮换会话密钥并注销其他所有设备的访问会话；当前设备的 B站登录态会保留。确定继续？')) return;
     btnRevoke.disabled = true;
     apiJson('/api/auth/revoke', {
       method: 'POST',
@@ -898,7 +898,7 @@
         throw new Error((r.data && r.data.error && r.data.error.message) || '操作失败');
       }
       toast('已注销其他设备登录');
-      setBiliState({ loggedIn: false, user: null });
+      setBiliState((r.data && r.data.bili) || { loggedIn: false, user: null });
       renderAdminBili();
     }).catch(function (err) {
       toast((err && err.message) || '操作失败');

@@ -1647,10 +1647,12 @@ async function handleApi(req, res, url, ip) {
       console.error('[auth] 保存新密码失败：', e.message);
       throw new HttpError(500, 'SAVE_FAILED', '保存新密码失败，请检查数据目录权限');
     }
+    // 修改密码属于高危操作，同时清空 B站登录态，要求重新扫码确认账号归属
+    clearBiliSession();
     clearLoginFails(ip);
     audit(req, 'auth.password_changed');
     const token = signSession(AUTH_TTL_MS, req);
-    return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, token, Math.floor(AUTH_TTL_MS / 1000)) });
+    return sendJson(req, res, 200, { ok: true, bili: biliPublicState() }, { 'Set-Cookie': sessionCookie(req, token, Math.floor(AUTH_TTL_MS / 1000)) });
   }
 
   if (pathname === '/api/search') {
