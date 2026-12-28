@@ -21,7 +21,10 @@
     film: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>',
     layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg>',
     shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.5 3.2 7.6 7.5 9 4.3-1.4 7.5-4.5 7.5-9V6L12 3Z"/><path d="m9 12 2.2 2.2L15.2 10"/></svg>',
-    message: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-8 8H5l-2 2V12a9 9 0 0 1 9-9h1a8 8 0 0 1 8 8Z"/></svg>'
+    message: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-8 8H5l-2 2V12a9 9 0 0 1 9-9h1a8 8 0 0 1 8 8Z"/></svg>',
+    user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20.5c.8-3.8 3.9-6 8-6s7.2 2.2 8 6"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.3-4.3L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.3L20 15.5"/><path d="M20 20v-4.5h-4.5"/></svg>',
+    logout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M15 8l4 4-4 4"/><path d="M19 12H9"/></svg>'
   };
 
   function svgIcon(name) {
@@ -66,6 +69,28 @@
   var theaterPrev = $('#theater-prev');
   var theaterNext = $('#theater-next');
   var theaterCopy = $('#theater-copy');
+
+  var playerNative = $('#player-native');
+  var theaterVideo = $('#theater-video');
+  var playerStatus = $('#player-status');
+  var playerStatusText = $('#player-status-text');
+  var qualityBar = $('#quality-bar');
+  var qualityOptions = $('#quality-options');
+  var qualityTip = $('#quality-tip');
+
+  var btnBili = $('#btn-bili');
+  var biliAccountText = $('#bili-account-text');
+  var biliAvatar = $('#bili-avatar');
+  var biliUserIco = $('#bili-user-ico');
+  var biliLoginEl = $('#bili-login');
+  var qrBox = $('#qr-box');
+  var qrCode = $('#qr-code');
+  var qrMask = $('#qr-mask');
+  var qrMaskText = $('#qr-mask-text');
+  var qrStatus = $('#qr-status');
+  var qrRefresh = $('#qr-refresh');
+  var biliLogoutBtn = $('#bili-logout');
+  var loginUser = $('#login-user');
 
   var settingsEl = $('#settings');
   var keyInput = $('#yt-key-input');
@@ -147,6 +172,34 @@
     toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2600);
   }
 
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // 统一 API 请求：访问会话失效（UNAUTHORIZED）时跳回密码页
+  function apiJson(url, opts) {
+    opts = opts || {};
+    opts.credentials = 'same-origin';
+    return fetch(url, opts)
+      .then(function (res) {
+        return res
+          .json()
+          .catch(function () { return null; })
+          .then(function (data) {
+            if (res.status === 401 && data && data.error && data.error.code === 'UNAUTHORIZED') {
+              location.href = '/login.html';
+              throw new Error('访问会话已失效，请重新输入访问密码');
+            }
+            return { res: res, data: data };
+          });
+      });
+  }
+
   /* ------------------------------ 状态 ------------------------------ */
 
   function emptySource() {
@@ -163,6 +216,11 @@
 
   var theater = { list: [], index: -1 };
   var lastFocus = null;
+
+  // B站登录态与站内播放器状态
+  var biliState = { loggedIn: false, user: null };
+  var qr = { key: '', timer: null, seq: 0 };
+  var player = { dash: null, token: '', seq: 0, quality: '', videoList: [], item: null, mode: 'embed' };
 
   function isBusy() { return state.bili.loading || state.yt.loading; }
 
@@ -187,12 +245,7 @@
     var page = s.page + 1;
     var url = '/api/search?source=bilibili&q=' + encodeURIComponent(state.q) + '&page=' + page;
 
-    return fetch(url, { headers: { Accept: 'application/json' } })
-      .then(function (res) {
-        return res.json().catch(function () { return null; }).then(function (data) {
-          return { res: res, data: data };
-        });
-      })
+    return apiJson(url, { headers: { Accept: 'application/json' } })
       .then(function (r) {
         if (seq !== state.seq) return;
         if (!r.res.ok || !r.data) {
@@ -228,12 +281,7 @@
     var key = getYtKey();
     if (key) headers['x-yt-key'] = key;
 
-    return fetch('/api/youtube?' + params.toString(), { headers: headers })
-      .then(function (res) {
-        return res.json().catch(function () { return null; }).then(function (data) {
-          return { res: res, data: data };
-        });
-      })
+    return apiJson('/api/youtube?' + params.toString(), { headers: headers })
       .then(function (r) {
         if (seq !== state.seq) return;
         var code = r.data && r.data.error && r.data.error.code;
@@ -602,7 +650,7 @@
     el.classList.add('open');
     el.setAttribute('aria-hidden', 'false');
     document.body.classList.add('modal-open');
-    var focusable = el.querySelector('.settings-panel input, .theater-panel .icon-btn:not([disabled]), .settings-panel button:not([disabled])');
+    var focusable = el.querySelector('.settings-panel input, .theater-panel .icon-btn:not([disabled]), .settings-panel button:not([disabled]), .login-panel button:not([disabled])');
     if (focusable) {
       setTimeout(function () { try { focusable.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 80);
     }
@@ -617,7 +665,399 @@
     }
   }
 
+  /* ---------- B站账号与扫码登录 ---------- */
+
+  function setBiliState(b) {
+    biliState = { loggedIn: Boolean(b && b.loggedIn), user: (b && b.user) || null };
+    renderBiliAccount();
+  }
+
+  function renderBiliAccount() {
+    var u = biliState.user || {};
+    if (biliState.loggedIn) {
+      btnBili.classList.add('logged-in');
+      btnBili.title = '已登录 B站：' + (u.uname || '') + '（点击管理）';
+      biliAccountText.textContent = u.uname || '已登录 B站';
+      if (u.face) {
+        biliAvatar.src = u.face;
+        biliAvatar.hidden = false;
+        biliUserIco.hidden = true;
+      } else {
+        biliAvatar.hidden = true;
+        biliAvatar.removeAttribute('src');
+        biliUserIco.hidden = false;
+      }
+    } else {
+      btnBili.classList.remove('logged-in');
+      btnBili.title = '登录 B站账号，在站内观看 1080P 高清画质';
+      biliAccountText.textContent = 'B站登录';
+      biliAvatar.hidden = true;
+      biliAvatar.removeAttribute('src');
+      biliUserIco.hidden = false;
+    }
+  }
+
+  function setQrStatus(text, cls) {
+    qrStatus.textContent = text || '';
+    qrStatus.className = 'qr-status' + (cls ? ' ' + cls : '');
+  }
+
+  function showQrMask(text) {
+    qrMaskText.textContent = text || '';
+    qrMask.hidden = false;
+  }
+
+  function stopQrPolling() {
+    clearTimeout(qr.timer);
+    qr.timer = null;
+    qr.seq++;
+    qr.key = '';
+  }
+
+  function renderBiliLoginModal() {
+    var logged = biliState.loggedIn;
+    qrBox.hidden = logged;
+    loginUser.hidden = !logged;
+    qrRefresh.hidden = logged;
+    biliLogoutBtn.hidden = !logged;
+    if (logged) {
+      var u = biliState.user || {};
+      loginUser.replaceChildren();
+      if (u.face) {
+        var img = document.createElement('img');
+        img.className = 'login-user-avatar';
+        img.alt = '';
+        img.referrerPolicy = 'no-referrer';
+        img.src = u.face;
+        img.addEventListener('error', function () { img.remove(); }, { once: true });
+        loginUser.appendChild(img);
+      }
+      var info = document.createElement('div');
+      info.className = 'login-user-info';
+      var name = document.createElement('strong');
+      name.textContent = u.uname || 'B站用户';
+      var sub = document.createElement('span');
+      sub.textContent = '已登录 · 可在站内直接播放账号权限内的高清画质';
+      info.appendChild(name);
+      info.appendChild(sub);
+      loginUser.appendChild(info);
+      setQrStatus('已登录 B站账号：' + (u.uname || ''), 'ok');
+    }
+  }
+
+  function openBiliLogin() {
+    renderBiliLoginModal();
+    openModal(biliLoginEl);
+    if (!biliState.loggedIn) startQr();
+  }
+
+  function closeBiliLogin() {
+    stopQrPolling();
+    closeModal(biliLoginEl);
+    if (biliState.loggedIn && theaterEl.classList.contains('open') && player.item && player.item.source === 'bilibili' && player.mode === 'embed') {
+      fillTheater();
+    }
+  }
+
+  function startQr() {
+    stopQrPolling();
+    var seq = qr.seq;
+    qrBox.classList.remove('scanned');
+    qrMask.hidden = true;
+    qrCode.replaceChildren();
+    setQrStatus('正在获取二维码…', '');
+    apiJson('/api/bili/qr/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: '{}'
+    }).then(function (r) {
+      if (seq !== qr.seq) return;
+      if (!r.res.ok || !r.data || !r.data.key || !r.data.url) {
+        throw new Error((r.data && r.data.error && r.data.error.message) || '获取二维码失败');
+      }
+      qr.key = r.data.key;
+      var q = qrcode(0, 'M');
+      q.addData(r.data.url);
+      q.make();
+      qrCode.innerHTML = q.createSvgTag({ cellSize: 8, margin: 16, scalable: true });
+      setQrStatus('请使用 B站手机客户端扫码登录', '');
+      scheduleQrPoll(seq, 1500);
+    }).catch(function (err) {
+      if (seq !== qr.seq) return;
+      setQrStatus((err && err.message) || '获取二维码失败', 'err');
+      showQrMask('获取失败，点此刷新');
+    });
+  }
+
+  function scheduleQrPoll(seq, delay) {
+    clearTimeout(qr.timer);
+    qr.timer = setTimeout(function () { pollQr(seq); }, delay);
+  }
+
+  function pollQr(seq) {
+    if (seq !== qr.seq || !qr.key || !biliLoginEl.classList.contains('open')) return;
+    apiJson('/api/bili/qr/poll?key=' + encodeURIComponent(qr.key), { headers: { Accept: 'application/json' } })
+      .then(function (r) {
+        if (seq !== qr.seq) return;
+        if (!r.res.ok || !r.data) {
+          throw new Error((r.data && r.data.error && r.data.error.message) || '查询扫码状态失败');
+        }
+        var d = r.data;
+        if (d.status === 'confirmed') {
+          stopQrPolling();
+          setBiliState({ loggedIn: true, user: d.user });
+          renderBiliLoginModal();
+          setQrStatus('登录成功，欢迎 ' + ((d.user && d.user.uname) || '') + '！', 'ok');
+          toast('B站账号登录成功');
+          if (theaterEl.classList.contains('open') && player.item && player.item.source === 'bilibili') fillTheater();
+          return;
+        }
+        if (d.status === 'expired') {
+          setQrStatus(d.message || '二维码已过期，请刷新', 'warn');
+          showQrMask('二维码已过期，点此刷新');
+          return;
+        }
+        if (d.status === 'error') {
+          setQrStatus(d.message || '登录失败，请重试', 'err');
+          showQrMask('登录失败，点此刷新');
+          return;
+        }
+        if (d.status === 'scanned') {
+          qrBox.classList.add('scanned');
+          setQrStatus(d.message || '已扫码，请在手机上确认', 'info');
+        }
+        scheduleQrPoll(seq, 2000);
+      })
+      .catch(function (err) {
+        if (seq !== qr.seq) return;
+        setQrStatus((err && err.message) || '网络异常，稍后重试…', 'err');
+        scheduleQrPoll(seq, 4000);
+      });
+  }
+
+  function doBiliLogout() {
+    biliLogoutBtn.disabled = true;
+    apiJson('/api/bili/logout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: '{}'
+    }).then(function (r) {
+      if (!r.res.ok || (r.data && r.data.error)) {
+        throw new Error((r.data && r.data.error && r.data.error.message) || '退出登录失败');
+      }
+      setBiliState({ loggedIn: false, user: null });
+      toast('已退出 B站登录');
+      renderBiliLoginModal();
+      startQr();
+    }).catch(function (err) {
+      toast((err && err.message) || '退出登录失败');
+    }).then(function () {
+      biliLogoutBtn.disabled = false;
+    });
+  }
+
   /* ---------- 播放器 ---------- */
+
+  function setQualityHint(html) { theaterQuality.innerHTML = html; }
+  function biliLoginButtonHtml() { return '<button type="button" class="link-btn" data-action="bili-login">扫码登录 B站</button>'; }
+
+  function showPlayerStatus(text, withSpinner) {
+    playerStatusText.textContent = text || '';
+    playerStatus.classList.toggle('with-spinner', Boolean(withSpinner));
+    playerStatus.hidden = false;
+  }
+  function hidePlayerStatus() { playerStatus.hidden = true; }
+
+  function destroyDash() {
+    var old = player.dash;
+    player.dash = null;
+    if (old) {
+      try { old.reset(); } catch (e) { /* ignore */ }
+    }
+    try { theaterVideo.pause(); } catch (e) { /* ignore */ }
+    theaterVideo.removeAttribute('src');
+    while (theaterVideo.firstChild) theaterVideo.removeChild(theaterVideo.firstChild);
+    try { theaterVideo.load(); } catch (e) { /* ignore */ }
+  }
+
+  function teardownPlayer() {
+    player.seq++;
+    destroyDash();
+    playerNative.hidden = true;
+    theaterFrame.hidden = false;
+    theaterFrame.src = 'about:blank';
+    qualityBar.hidden = true;
+    qualityOptions.replaceChildren();
+    qualityTip.textContent = '';
+    hidePlayerStatus();
+    player.token = '';
+    player.quality = '';
+    player.videoList = [];
+    player.mode = 'embed';
+  }
+
+  function showEmbed(item, hintHtml) {
+    player.mode = 'embed';
+    qualityBar.hidden = true;
+    playerNative.hidden = true;
+    theaterFrame.hidden = false;
+    theaterFrame.src = item.embed;
+    setQualityHint(hintHtml);
+  }
+
+  function handlePlayError(seq, err) {
+    if (seq !== player.seq) return;
+    var item = player.item;
+    var msg = esc((err && err.message) || '播放失败');
+    teardownPlayer();
+    if (!item) return;
+    showEmbed(item, '<strong>站内播放失败：</strong>' + msg + '，已切换为官方嵌入播放器。如需站内 1080P，请 ' + biliLoginButtonHtml() + ' 后重试。');
+  }
+
+  function renderQualityOptions() {
+    qualityOptions.replaceChildren();
+    var list = player.videoList || [];
+    if (!list.length) {
+      qualityBar.hidden = true;
+      return;
+    }
+    qualityBar.hidden = false;
+    if (list.length === 1) {
+      var only = document.createElement('span');
+      only.className = 'quality-only';
+      only.textContent = list[0].desc || String(list[0].id);
+      qualityOptions.appendChild(only);
+    } else {
+      list.forEach(function (v) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'quality-btn' + (v.key === player.quality ? ' active' : '');
+        b.dataset.q = v.key;
+        b.textContent = v.desc || String(v.id);
+        b.title = (v.width && v.height ? v.width + '×' + v.height + ' · ' : '') + Math.round((v.bandwidth || 0) / 1000) + ' kbps';
+        b.addEventListener('click', function () { switchQuality(v.key); });
+        qualityOptions.appendChild(b);
+      });
+    }
+    qualityTip.textContent = '清晰度由 B站账号权限决定';
+  }
+
+  function initDash(seq, qKey, startTime, stayPaused) {
+    if (seq !== player.seq) return;
+    if (!window.dashjs || !window.dashjs.MediaPlayer) {
+      handlePlayError(seq, new Error('播放组件加载失败，请刷新页面重试'));
+      return;
+    }
+    destroyDash();
+    player.quality = qKey;
+    showPlayerStatus('正在缓冲视频…', true);
+    var url = '/api/bili/mpd/' + encodeURIComponent(player.token) + '.mpd?q=' + encodeURIComponent(qKey);
+    var p = null;
+    try {
+      p = dashjs.MediaPlayer().create();
+      try {
+        p.updateSettings({
+          debug: { logLevel: dashjs.Debug ? dashjs.Debug.LOG_LEVEL_NONE : 0 },
+          streaming: {
+            buffer: { fastSwitchEnabled: true, stableBufferTime: 12, bufferTimeAtTopQuality: 30 },
+            abr: { initialBitrate: { audio: -1, video: -1 } }
+          }
+        });
+      } catch (e) { /* 忽略不支持的设置项 */ }
+      player.dash = p;
+      p.on('canPlay', function () { if (player.dash === p) hidePlayerStatus(); });
+      p.on('playbackStarted', function () { if (player.dash === p) hidePlayerStatus(); });
+      p.on('playbackWaiting', function () { if (player.dash === p) showPlayerStatus('缓冲中…', true); });
+      p.on('playbackStalled', function () { if (player.dash === p) showPlayerStatus('缓冲中…', true); });
+      p.on('playbackError', function (e) {
+        if (player.dash !== p) return;
+        handlePlayError(seq, new Error((e && e.error && e.error.message) || '视频播放失败'));
+      });
+      p.on('error', function (e) {
+        if (player.dash !== p) return;
+        var msg = '';
+        try {
+          if (e && e.error) msg = typeof e.error === 'string' ? e.error : (e.error.message || String(e.error));
+        } catch (err) { /* ignore */ }
+        handlePlayError(seq, new Error(msg || '视频流加载失败'));
+      });
+      if (startTime > 0) {
+        p.on('streamInitialized', function () {
+          if (player.dash !== p) return;
+          try { theaterVideo.currentTime = startTime; } catch (e) { /* ignore */ }
+        });
+      }
+      p.initialize(theaterVideo, url, false);
+    } catch (err) {
+      handlePlayError(seq, err);
+      return;
+    }
+    if (!stayPaused) {
+      try {
+        var pr = theaterVideo.play();
+        if (pr && typeof pr.catch === 'function') pr.catch(function () { hidePlayerStatus(); });
+      } catch (e) { hidePlayerStatus(); }
+    }
+  }
+
+  function switchQuality(key) {
+    if (!player.token || key === player.quality || player.mode !== 'native') return;
+    var seq = player.seq;
+    var t = 0, wasPaused = true;
+    try { t = theaterVideo.currentTime || 0; } catch (e) { /* ignore */ }
+    try { wasPaused = theaterVideo.paused; } catch (e) { /* ignore */ }
+    var desc = '';
+    (player.videoList || []).forEach(function (v) { if (v.key === key) desc = v.desc || String(v.id); });
+    Array.prototype.forEach.call(qualityOptions.querySelectorAll('.quality-btn'), function (b) {
+      b.classList.toggle('active', b.dataset.q === key);
+    });
+    initDash(seq, key, t, wasPaused);
+    toast('已切换至 ' + (desc || key));
+  }
+
+  function startNativePlay(item) {
+    var seq = ++player.seq;
+    player.mode = 'native';
+    player.item = item;
+    theaterFrame.hidden = true;
+    theaterFrame.src = 'about:blank';
+    playerNative.hidden = false;
+    qualityBar.hidden = true;
+    qualityOptions.replaceChildren();
+    showPlayerStatus('正在获取高清视频流…', true);
+    setQualityHint('<strong>站内高清播放：</strong>正在通过 B站账号获取播放地址…');
+
+    apiJson('/api/bili/play', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ bvid: item.id, p: 1 })
+    }).then(function (r) {
+      if (seq !== player.seq) return;
+      var code = r.data && r.data.error && r.data.error.code;
+      if (!r.res.ok || !r.data || r.data.error) {
+        var err = new Error((r.data && r.data.error && r.data.error.message) || '获取播放地址失败');
+        err.code = code || '';
+        throw err;
+      }
+      player.token = r.data.token;
+      player.videoList = r.data.video || [];
+      var qKey = r.data.defaultQuality || (player.videoList[0] && player.videoList[0].key);
+      if (!qKey) throw new Error('没有可用的清晰度');
+      renderQualityOptions();
+      setQualityHint('<strong>站内高清播放：</strong>正在加载视频，可在上方切换清晰度。画质取决于 B站账号权限（1080P+ / 4K 等可能需要大会员）。');
+      initDash(seq, qKey, 0, false);
+    }).catch(function (err) {
+      if (seq !== player.seq) return;
+      if (err && err.code === 'BILI_NOT_LOGGED_IN') {
+        setBiliState({ loggedIn: false, user: null });
+        teardownPlayer();
+        showEmbed(item, '<strong>B站登录已失效：</strong>请 ' + biliLoginButtonHtml() + ' 后，在站内播放 1080P 高清画质。');
+        openBiliLogin();
+        return;
+      }
+      handlePlayError(seq, err);
+    });
+  }
 
   function openTheater(item) {
     theater.list = visibleItems();
@@ -634,7 +1074,8 @@
     var item = theater.list[theater.index];
     if (!item) return;
 
-    theaterFrame.src = item.embed;
+    teardownPlayer();
+    player.item = item;
     theaterTitle.textContent = item.title;
     theaterTitle.title = item.title;
     theaterSrc.textContent = item.source === 'bilibili' ? 'Bilibili' : 'YouTube';
@@ -678,15 +1119,13 @@
     theaterOpen.href = item.url;
 
     if (item.source === 'bilibili') {
-      theaterQuality.innerHTML =
-        '<strong>高清画质：</strong>播放器已开启官方高清参数（high_quality=1）。未登录时通常最高 480P/720P；' +
-        '<strong>登录 B站账号后可选 1080P</strong>（部分 1080P+ / 4K 需大会员）。' +
-        '<a href="https://passport.bilibili.com/login" target="_blank" rel="noopener">去登录 B站 ↗</a>';
+      if (biliState.loggedIn) {
+        startNativePlay(item);
+      } else {
+        showEmbed(item, '<strong>站内 1080P 高清：</strong>请 ' + biliLoginButtonHtml() + '（扫码确认），无需跳转 B站即可在站内播放高清画质。未登录时使用官方嵌入播放器。');
+      }
     } else {
-      theaterQuality.innerHTML =
-        '<strong>高清画质：</strong>播放器会使用你浏览器中的 YouTube 登录状态，' +
-        '<strong>登录后点播放器右下角齿轮即可选择 1080P / 4K</strong>。若视频禁止嵌入或无法播放，请点「在原站打开」。' +
-        '<a href="https://www.youtube.com/" target="_blank" rel="noopener">打开 YouTube ↗</a>';
+      showEmbed(item, '<strong>高清画质：</strong>播放器会使用你浏览器中的 YouTube 登录状态，<strong>登录后点播放器右下角齿轮即可选择 1080P / 4K</strong>。若视频禁止嵌入或无法播放，请点「在原站打开」。<a href="https://www.youtube.com/" target="_blank" rel="noopener">打开 YouTube ↗</a>');
     }
 
     var multi = theater.list.length > 1;
@@ -702,7 +1141,7 @@
   }
 
   function closeTheater() {
-    theaterFrame.src = 'about:blank';
+    teardownPlayer();
     closeModal(theaterEl);
   }
 
@@ -784,12 +1223,7 @@
     }
     keyTestBtn.disabled = true;
     setKeyStatus('正在测试连接…', 'info');
-    fetch('/api/youtube?q=' + encodeURIComponent('test'), { headers: { 'x-yt-key': key } })
-      .then(function (res) {
-        return res.json().catch(function () { return null; }).then(function (data) {
-          return { res: res, data: data };
-        });
-      })
+    apiJson('/api/youtube?q=' + encodeURIComponent('test'), { headers: { 'x-yt-key': key } })
       .then(function (r) {
         if (r.res.ok && r.data && Array.isArray(r.data.items)) {
           setKeyStatus('连接成功，Key 可用 ✓（本次测试消耗约 101 单位配额）', 'ok');
@@ -831,6 +1265,14 @@
 
     $('#btn-settings').addEventListener('click', openSettings);
     $('#notice-config-key').addEventListener('click', openSettings);
+    btnBili.addEventListener('click', openBiliLogin);
+    qrRefresh.addEventListener('click', startQr);
+    qrMask.addEventListener('click', startQr);
+    biliLogoutBtn.addEventListener('click', doBiliLogout);
+    theaterQuality.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-action]');
+      if (btn && btn.getAttribute('data-action') === 'bili-login') openBiliLogin();
+    });
 
     keySaveBtn.addEventListener('click', saveKey);
     keyClearBtn.addEventListener('click', clearKey);
@@ -854,6 +1296,7 @@
       el.addEventListener('click', function () {
         var modal = el.closest('.modal');
         if (modal === theaterEl) closeTheater();
+        else if (modal === biliLoginEl) closeBiliLogin();
         else if (modal) closeModal(modal);
       });
     });
@@ -861,13 +1304,15 @@
     document.addEventListener('keydown', function (e) {
       var theaterOpen = theaterEl.classList.contains('open');
       var settingsOpen = settingsEl.classList.contains('open');
+      var biliLoginOpen = biliLoginEl.classList.contains('open');
 
       if (e.key === 'Escape') {
-        if (theaterOpen) closeTheater();
+        if (biliLoginOpen) closeBiliLogin();
+        else if (theaterOpen) closeTheater();
         else if (settingsOpen) closeModal(settingsEl);
         return;
       }
-      if (theaterOpen && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (theaterOpen && !biliLoginOpen && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.altKey && !e.ctrlKey && !e.metaKey) {
         if (theater.list.length > 1) {
           e.preventDefault();
           stepTheater(e.key === 'ArrowLeft' ? -1 : 1);
@@ -875,7 +1320,7 @@
         return;
       }
       var tag = (document.activeElement && document.activeElement.tagName) || '';
-      if (e.key === '/' && !theaterOpen && !settingsOpen && tag !== 'INPUT' && tag !== 'TEXTAREA') {
+      if (e.key === '/' && !theaterOpen && !settingsOpen && !biliLoginOpen && tag !== 'INPUT' && tag !== 'TEXTAREA') {
         e.preventDefault();
         searchInput.focus();
         searchInput.select();
@@ -884,6 +1329,22 @@
   }
 
   /* ------------------------------ 初始化 ------------------------------ */
+
+  function loadAuthStatus() {
+    return fetch('/api/auth/status', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (data) { return { res: res, data: data }; });
+      })
+      .then(function (r) {
+        if (!r.res.ok || !r.data) return;
+        if (!r.data.authed) {
+          location.href = '/login.html';
+          return;
+        }
+        setBiliState(r.data.bili || {});
+      })
+      .catch(function () { /* ignore */ });
+  }
 
   function init() {
     // 静态图标水合
@@ -903,6 +1364,8 @@
     renderSegmented();
     renderChips();
     bindEvents();
+    renderBiliAccount();
+    loadAuthStatus();
 
     if (initQ) {
       startSearch(initQ, initSource, { scroll: false });

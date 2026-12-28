@@ -1,22 +1,34 @@
 'use strict';
 
 /**
- * VidSeek 后端：零依赖 Node.js 服务
- *  - 静态资源托管 (public/)
- *  - GET /api/search?source=bilibili&q=&page=    Bilibili 视频搜索代理
- *  - GET /api/youtube?q=&pageToken=              YouTube Data API v3 代理（Key 由请求头 x-yt-key 或环境变量 YOUTUBE_API_KEY 提供）
- *  - GET /api/health
+ * VidSeek 后端 v2：零依赖 Node.js 服务
  *
- * 说明：本站不接触、不保存任何用户的 B站 / YouTube 账号信息。
- * 播放统一使用官方嵌入播放器，高清画质取决于用户浏览器中已登录的官方账号权限。
+ *  - 访问控制：整站需要访问密码（环境变量 SITE_PASSWORD，未设置时自动生成并打印到日志）
+ *  - 安全加固：CSP / 安全响应头 / 限速 / 登录失败锁定 / 同源校验 / 请求体大小限制
+ *  - 静态资源托管 (public/)
+ *  - GET  /api/health
+ *  - GET  /api/auth/status
+ *  - POST /api/auth/login          { password }
+ *  - POST /api/auth/logout
+ *  - GET  /api/search?source=bilibili&q=&page=
+ *  - GET  /api/youtube?q=&pageToken=
+ *  - POST /api/bili/qr/start       B 站扫码登录：生成二维码
+ *  - GET  /api/bili/qr/poll?key=   B 站扫码登录：轮询状态
+ *  - POST /api/bili/logout
+ *  - POST /api/bili/play           { bvid, p } 获取站内 DASH 播放会话
+ *  - GET  /api/bili/mpd/<token>.mpd?q=  生成 MPD
+ *  - GET  /api/bili/stream/<token>/<key>  B 站 CDN 流代理（支持 Range）
  */
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { Readable } = require('stream');
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const ENV_YT_KEY = (process.env.YOUTUBE_API_KEY || '').trim();
 const YT_API_BASE = (process.env.YT_API_BASE || 'https://www.googleapis.com/youtube/v3').replace(/\/+$/, '');
 
@@ -31,15 +43,50 @@ const BILI_HEADERS = {
   'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
 };
 
+const BILI_CDN_HEADERS = {
+  'User-Agent': UA,
+  Referer: 'https://www.bilibili.com/',
+  Accept: '*/*',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+};
+
+const CSP =
+  "default-src 'self'; " +
+  "script-src 'self'; " +
+  "style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob: https://*.hdslb.com https://*.ytimg.com https://*.ggpht.com; " +
+  "media-src 'self' blob:; " +
+  "frame-src https://player.bilibili.com https://www.youtube.com https://www.youtube-nocookie.com; " +
+  "connect-src 'self'; " +
+  "worker-src 'self' blob:; " +
+  "font-src 'self'; " +
+  "base-uri 'self'; " +
+  "form-action 'self'; " +
+  "frame-ancestors 'none'; " +
+  "object-src 'none'";
+
+const AUTH_TTL_MS = 30 * 24 * 3600 * 1000;
+const COOKIE_NAME = 'vs_sid';
+const FAIL_MAX = 5;
+const FAIL_WINDOW = 15 * 60 * 1000;
+const FAIL_LOCK = 15 * 60 * 1000;
+
 class HttpError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, headers) {
     super(message);
     this.status = status;
     this.code = code;
+    this.headers = headers || null;
   }
 }
 
-/* ------------------------------- 工具函数 ------------------------------- */
+/* ------------------------------- 基础工具 ------------------------------- */
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function sha256(s) {
+  return crypto.createHash('sha256').update(String(s)).digest('hex');
+}
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
   const ctrl = new AbortController();
@@ -51,18 +98,315 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
   }
 }
 
-function sendJson(res, status, payload) {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  });
-  res.end(body);
+function isHttps(req) {
+  if (req.socket && req.socket.encrypted) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
 }
 
+function clientIp(req) {
+  const parts = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const ip = parts.length ? parts[parts.length - 1] : (req.socket && req.socket.remoteAddress) || 'unknown';
+  return String(ip).replace(/^::ffff:/, '');
+}
+
+function securityHeaders(req) {
+  const h = {
+    'Content-Security-Policy': CSP,
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+    'Cross-Origin-Opener-Policy': 'same-origin',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'X-DNS-Prefetch-Control': 'off',
+  };
+  if (isHttps(req)) h['Strict-Transport-Security'] = 'max-age=15552000; includeSubDomains';
+  return h;
+}
+
+function sendJson(req, res, status, payload, extraHeaders) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    ...securityHeaders(req),
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    ...(extraHeaders || {}),
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+function redirect(res, location) {
+  res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', 'Content-Length': '0' });
+  res.end();
+}
+
+function parseCookies(req) {
+  const out = {};
+  const raw = String(req.headers.cookie || '');
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i <= 0) continue;
+    const k = part.slice(0, i).trim();
+    const v = part.slice(i + 1).trim();
+    if (k && !(k in out)) out[k] = v;
+  }
+  return out;
+}
+
+function readBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > maxBytes) {
+        done = true;
+        reject(new HttpError(413, 'BODY_TOO_LARGE', '请求内容过大'));
+        try {
+          req.resume();
+        } catch (_) {
+          /* ignore */
+        }
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+async function readJson(req, maxBytes = 8192) {
+  const ct = String(req.headers['content-type'] || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (ct !== 'application/json') throw new HttpError(415, 'BAD_CONTENT_TYPE', '请求格式不支持（需要 application/json）');
+  const buf = await readBody(req, maxBytes);
+  if (!buf.length) return {};
+  let j;
+  try {
+    j = JSON.parse(buf.toString('utf8'));
+  } catch (_) {
+    throw new HttpError(400, 'BAD_JSON', '请求内容不是有效的 JSON');
+  }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new HttpError(400, 'BAD_JSON', '请求内容格式不正确');
+  return j;
+}
+
+function requireSameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return; // 非浏览器客户端无 Origin；会话 Cookie 为 SameSite=Lax，跨站页面无法携带
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  let oHost = '';
+  try {
+    oHost = new URL(String(origin)).host.toLowerCase();
+  } catch (_) {
+    throw new HttpError(403, 'BAD_ORIGIN', '请求来源校验失败');
+  }
+  if (!host || oHost !== host) throw new HttpError(403, 'BAD_ORIGIN', '请求来源校验失败');
+}
+
+/* ------------------------------- 限速与锁定 ------------------------------- */
+
+const buckets = new Map();
+
+function rateLimit(name, ip, limit, windowMs) {
+  const now = Date.now();
+  const key = name + '|' + ip;
+  let b = buckets.get(key);
+  if (!b || now >= b.reset) {
+    b = { count: 0, reset: now + windowMs };
+    buckets.set(key, b);
+  }
+  b.count += 1;
+  if (buckets.size > 5000) {
+    for (const [k, v] of buckets) {
+      if (now >= v.reset) buckets.delete(k);
+    }
+  }
+  if (b.count > limit) {
+    const retry = Math.max(1, Math.ceil((b.reset - now) / 1000));
+    throw new HttpError(429, 'RATE_LIMITED', '请求过于频繁，请稍后再试', { 'Retry-After': String(retry) });
+  }
+}
+
+const loginFails = new Map(); // ip -> { count, first, lockedUntil }
+
+function loginLockRemaining(ip) {
+  const f = loginFails.get(ip);
+  if (!f) return 0;
+  const now = Date.now();
+  if (f.lockedUntil && now < f.lockedUntil) return Math.ceil((f.lockedUntil - now) / 1000);
+  if (!f.lockedUntil && now - f.first > FAIL_WINDOW) {
+    loginFails.delete(ip);
+  }
+  return 0;
+}
+
+function recordLoginFail(ip) {
+  const now = Date.now();
+  let f = loginFails.get(ip);
+  if (!f || (f.lockedUntil && now > f.lockedUntil) || (!f.lockedUntil && now - f.first > FAIL_WINDOW)) {
+    f = { count: 0, first: now, lockedUntil: 0 };
+  }
+  f.count += 1;
+  if (f.count >= FAIL_MAX) f.lockedUntil = now + FAIL_LOCK;
+  loginFails.set(ip, f);
+  if (loginFails.size > 5000) loginFails.clear();
+  return f;
+}
+
+function clearLoginFails(ip) {
+  loginFails.delete(ip);
+}
+
+/* ------------------------------- 访问密码与会话 ------------------------------- */
+
+let passwordVerifier = null; // { type:'sha256', hash } | { type:'scrypt', salt, hash }
+let sessionSecret = '';
+
+function generatePassword() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(16);
+  let out = '';
+  for (let i = 0; i < 16; i++) {
+    if (i && i % 4 === 0) out += '-';
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+function initAuth() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const envPw = String(process.env.SITE_PASSWORD || '').trim();
+  const authFile = path.join(DATA_DIR, 'auth.json');
+  const envSecret = String(process.env.SESSION_SECRET || '').trim();
+
+  if (envPw) {
+    passwordVerifier = { type: 'sha256', hash: sha256('vidseek-pw:' + envPw) };
+    sessionSecret = sha256('vidseek-sess:' + (envSecret || envPw));
+    console.log('[auth] 使用环境变量 SITE_PASSWORD 作为访问密码');
+    return;
+  }
+
+  let saved = null;
+  try {
+    saved = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+  } catch (_) {
+    /* 首次启动或文件损坏 */
+  }
+
+  if (saved && typeof saved.salt === 'string' && typeof saved.hash === 'string') {
+    passwordVerifier = { type: 'scrypt', salt: saved.salt, hash: saved.hash };
+    sessionSecret = saved.sessionSecret || sha256('vidseek-sess:' + saved.hash);
+    console.log('[auth] 已从 data/auth.json 加载访问密码校验信息（未设置 SITE_PASSWORD）');
+    return;
+  }
+
+  const pw = generatePassword();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pw, salt, 32).toString('hex');
+  const secret = crypto.randomBytes(32).toString('hex');
+  passwordVerifier = { type: 'scrypt', salt, hash };
+  sessionSecret = secret;
+  try {
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({ salt, hash, sessionSecret: secret, createdAt: new Date().toISOString() }, null, 2),
+      { mode: 0o600 }
+    );
+  } catch (e) {
+    console.error('[auth] 写入 data/auth.json 失败：', e.message);
+  }
+  console.log('==============================================================');
+  console.log('[auth] 未设置 SITE_PASSWORD，已自动生成访问密码：' + pw);
+  console.log('[auth] 请在部署平台设置 SITE_PASSWORD 环境变量以固定密码（容器重启后 data 目录可能不保留）。');
+  console.log('==============================================================');
+}
+
+function safeEqualHex(aHex, bHex) {
+  const a = Buffer.from(String(aHex), 'hex');
+  const b = Buffer.from(String(bHex), 'hex');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function verifyPassword(pw) {
+  if (!passwordVerifier) return false;
+  if (passwordVerifier.type === 'sha256') {
+    return safeEqualHex(sha256('vidseek-pw:' + pw), passwordVerifier.hash);
+  }
+  try {
+    const got = crypto.scryptSync(pw, passwordVerifier.salt, 32).toString('hex');
+    return safeEqualHex(got, passwordVerifier.hash);
+  } catch (_) {
+    return false;
+  }
+}
+
+function signSession(ttlMs) {
+  const payload = Buffer.from(
+    JSON.stringify({ exp: Date.now() + ttlMs, r: crypto.randomBytes(8).toString('hex') }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+
+function verifySession(token) {
+  if (!token || typeof token !== 'string' || token.length > 300) return false;
+  const i = token.indexOf('.');
+  if (i <= 0) return false;
+  const payload = token.slice(0, i);
+  const sig = token.slice(i + 1);
+  const expect = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expect);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const j = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return Boolean(j && typeof j.exp === 'number' && j.exp > Date.now());
+  } catch (_) {
+    return false;
+  }
+}
+
+function isAuthed(req) {
+  const cookies = parseCookies(req);
+  return verifySession(cookies[COOKIE_NAME]);
+}
+
+function sessionCookie(req, token, maxAgeSec) {
+  let c = `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
+  if (isHttps(req)) c += '; Secure';
+  return c;
+}
+
+/* ------------------------------- 文本与参数工具 ------------------------------- */
+
 function cleanQuery(raw) {
-  const q = String(raw || '').replace(/\s+/g, ' ').trim();
+  const q = String(raw || '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!q) throw new HttpError(400, 'BAD_QUERY', '请输入搜索关键词');
   if (q.length > 80) throw new HttpError(400, 'BAD_QUERY', '搜索关键词过长（最多 80 个字符）');
   return q;
@@ -90,16 +434,39 @@ function isoToSeconds(iso) {
   return (Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0);
 }
 
-/* ------------------------------ Bilibili ------------------------------ */
+function getSetCookies(res) {
+  const h = res.headers;
+  try {
+    if (typeof h.getSetCookie === 'function') {
+      const list = h.getSetCookie();
+      if (list && list.length) return list;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  try {
+    if (typeof h.raw === 'function') {
+      const raw = h.raw();
+      if (raw && raw['set-cookie']) return raw['set-cookie'];
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  const single = h.get('set-cookie');
+  if (!single) return [];
+  return single.split(/,\s*(?=[A-Za-z0-9_\-]+=)/);
+}
 
-let biliCookie = '';
-let biliCookieAt = 0;
-const BILI_COOKIE_TTL = 6 * 3600 * 1000;
+/* ------------------------------- Bilibili：匿名指纹 ------------------------------- */
+
+let anonBuvid = '';
+let anonBuvidAt = 0;
+const ANON_TTL = 6 * 3600 * 1000;
 const biliCache = new Map(); // key -> { at, data }
 const BILI_CACHE_TTL = 3 * 60 * 1000;
 
-async function getBiliCookie(force = false) {
-  if (!force && biliCookie && Date.now() - biliCookieAt < BILI_COOKIE_TTL) return biliCookie;
+async function getAnonBuvid(force = false) {
+  if (!force && anonBuvid && Date.now() - anonBuvidAt < ANON_TTL) return anonBuvid;
 
   // 首选：finger/spi 直接下发 buvid3 / buvid4
   try {
@@ -108,9 +475,9 @@ async function getBiliCookie(force = false) {
     });
     const j = await res.json();
     if (j && j.code === 0 && j.data && j.data.b_3) {
-      biliCookie = `buvid3=${j.data.b_3}; buvid4=${j.data.b_4 || ''}`;
-      biliCookieAt = Date.now();
-      return biliCookie;
+      anonBuvid = `buvid3=${j.data.b_3}; buvid4=${j.data.b_4 || ''}`;
+      anonBuvidAt = Date.now();
+      return anonBuvid;
     }
   } catch (_) {
     /* 继续走兜底方案 */
@@ -119,23 +486,151 @@ async function getBiliCookie(force = false) {
   // 兜底：访问首页，从 Set-Cookie 里取
   try {
     const res = await fetchWithTimeout('https://www.bilibili.com/', { headers: { 'User-Agent': UA } });
-    const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
     const jar = {};
-    for (const c of list) {
+    for (const c of getSetCookies(res)) {
       const kv = String(c).split(';')[0];
       const i = kv.indexOf('=');
       if (i > 0) jar[kv.slice(0, i).trim()] = kv.slice(i + 1).trim();
     }
     if (jar.buvid3) {
-      biliCookie = `buvid3=${jar.buvid3}; buvid4=${jar.buvid4 || ''}; b_nut=${jar.b_nut || ''}`;
-      biliCookieAt = Date.now();
-      return biliCookie;
+      anonBuvid = `buvid3=${jar.buvid3}; buvid4=${jar.buvid4 || ''}; b_nut=${jar.b_nut || ''}`;
+      anonBuvidAt = Date.now();
+      return anonBuvid;
     }
   } catch (_) {
     /* ignore */
   }
-  return biliCookie;
+  return anonBuvid;
 }
+
+/* ------------------------------- Bilibili：用户登录态 ------------------------------- */
+
+let biliSession = { cookies: {}, refreshToken: '', user: null, savedAt: 0 };
+
+function biliFilePath() {
+  return path.join(DATA_DIR, 'bili.enc');
+}
+
+function biliEncKey() {
+  return crypto.createHash('sha256').update('vidseek-bili:' + sessionSecret).digest();
+}
+
+function encryptJson(obj) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', biliEncKey(), iv);
+  const enc = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, enc]).toString('base64');
+}
+
+function decryptJson(b64) {
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.length < 29) throw new Error('bad ciphertext');
+  const iv = buf.subarray(0, 12);
+  const tag = buf.subarray(12, 28);
+  const enc = buf.subarray(28);
+  const d = crypto.createDecipheriv('aes-256-gcm', biliEncKey(), iv);
+  d.setAuthTag(tag);
+  return JSON.parse(Buffer.concat([d.update(enc), d.final()]).toString('utf8'));
+}
+
+function loadBiliSession() {
+  try {
+    const raw = fs.readFileSync(biliFilePath(), 'utf8').trim();
+    if (!raw) return;
+    const s = decryptJson(raw);
+    if (s && s.cookies && typeof s.cookies === 'object') {
+      biliSession = {
+        cookies: s.cookies,
+        refreshToken: s.refreshToken || '',
+        user: s.user || null,
+        savedAt: Number(s.savedAt) || 0,
+      };
+      console.log('[bili] 已加载 B 站登录态：' + (biliSession.user && biliSession.user.uname ? biliSession.user.uname : '未知用户'));
+    }
+  } catch (_) {
+    /* 没有保存的登录态或无法解密（例如 SITE_PASSWORD 已更换），忽略 */
+  }
+}
+
+function saveBiliSession() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(biliFilePath(), encryptJson(biliSession), { mode: 0o600 });
+  } catch (e) {
+    console.error('[bili] 保存 B 站登录态失败：', e.message);
+  }
+}
+
+function clearBiliSession() {
+  biliSession = { cookies: {}, refreshToken: '', user: null, savedAt: 0 };
+  try {
+    fs.unlinkSync(biliFilePath());
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function cookieStrFromMap(map) {
+  return Object.entries(map || {})
+    .filter(([k, v]) => k && v !== '' && v != null)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+async function biliCookieHeader() {
+  let s = cookieStrFromMap(biliSession.cookies);
+  if (!biliSession.cookies.buvid3) {
+    const anon = await getAnonBuvid();
+    if (anon) s = s ? s + '; ' + anon : anon;
+  }
+  return s;
+}
+
+function biliPublicState() {
+  return {
+    loggedIn: Boolean(biliSession.cookies && biliSession.cookies.SESSDATA),
+    user: biliSession.user || null,
+  };
+}
+
+async function biliApi(url, opts = {}) {
+  let res;
+  try {
+    res = await fetchWithTimeout(
+      url,
+      { headers: { ...BILI_HEADERS, ...(opts.cookie ? { Cookie: opts.cookie } : {}) } },
+      opts.timeoutMs || 12000
+    );
+  } catch (_) {
+    throw new HttpError(504, 'BILI_TIMEOUT', '连接 Bilibili 超时，请稍后重试');
+  }
+  let j = null;
+  try {
+    j = await res.json();
+  } catch (_) {
+    /* ignore */
+  }
+  return { res, j };
+}
+
+async function biliNavUser(cookie) {
+  try {
+    const { res, j } = await biliApi('https://api.bilibili.com/x/web-interface/nav', { cookie });
+    if (!res.ok || !j) return null;
+    const d = j.data || {};
+    if (j.code !== 0 || !d.isLogin) return null;
+    return {
+      mid: Number(d.mid) || 0,
+      uname: String(d.uname || ''),
+      face: String(d.face || ''),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/* ------------------------------- Bilibili：搜索 ------------------------------- */
 
 function mapBiliItem(it) {
   const bvid = String(it.bvid || '');
@@ -160,7 +655,7 @@ function mapBiliItem(it) {
       'https://player.bilibili.com/player.html?bvid=' +
       bvid +
       '&page=1&high_quality=1&danmaku=0&autoplay=0',
-    duration: 0, // 前端用 durationText 解析
+    duration: 0,
     durationText: String(it.duration || ''),
     views,
     danmaku,
@@ -175,7 +670,7 @@ async function searchBilibili(q, page) {
   if (hit && Date.now() - hit.at < BILI_CACHE_TTL) return hit.data;
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const cookie = await getBiliCookie(attempt > 0);
+    const cookie = await getAnonBuvid(attempt > 0);
     const apiUrl =
       'https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=' +
       encodeURIComponent(q) +
@@ -193,9 +688,9 @@ async function searchBilibili(q, page) {
       throw new HttpError(504, 'BILI_TIMEOUT', '连接 Bilibili 超时，请稍后重试');
     }
 
-    // 412 / 403 多为风控，刷新 Cookie 后重试一次
+    // 412 / 403 多为风控，刷新指纹后重试一次
     if (res.status === 412 || res.status === 403) {
-      biliCookie = '';
+      anonBuvid = '';
       if (attempt === 0) continue;
       throw new HttpError(502, 'BILI_BLOCKED', 'Bilibili 搜索暂时触发风控，请稍后再试');
     }
@@ -211,7 +706,7 @@ async function searchBilibili(q, page) {
     }
 
     if (j.code === -412) {
-      biliCookie = '';
+      anonBuvid = '';
       if (attempt === 0) continue;
       throw new HttpError(502, 'BILI_BLOCKED', 'Bilibili 搜索暂时触发风控，请稍后再试');
     }
@@ -247,7 +742,555 @@ async function searchBilibili(q, page) {
   throw new HttpError(502, 'BILI_BLOCKED', 'Bilibili 搜索暂时不可用，请稍后再试');
 }
 
-/* ------------------------------ YouTube ------------------------------ */
+/* ------------------------------- Bilibili：扫码登录 ------------------------------- */
+
+async function biliQrStart() {
+  const cookie = await getAnonBuvid();
+  const { res, j } = await biliApi(
+    'https://passport.bilibili.com/x/passport-login/web/qrcode/generate?source=main-fe-header&go_url=' +
+      encodeURIComponent('https://www.bilibili.com/'),
+    { cookie }
+  );
+  if (!res.ok || !j || j.code !== 0 || !j.data || !j.data.qrcode_key || !j.data.url) {
+    throw new HttpError(502, 'BILI_QR_FAIL', '获取 B 站登录二维码失败，请稍后重试');
+  }
+  return { key: String(j.data.qrcode_key), url: String(j.data.url) };
+}
+
+async function biliQrPoll(key) {
+  if (!/^[A-Za-z0-9]{16,64}$/.test(key)) throw new HttpError(400, 'BAD_KEY', '二维码参数无效');
+  const cookie = await biliCookieHeader();
+  const { res, j } = await biliApi(
+    'https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=' +
+      encodeURIComponent(key) +
+      '&source=main-fe-header',
+    { cookie }
+  );
+  if (!res.ok || !j) throw new HttpError(502, 'BILI_POLL_FAIL', '查询扫码状态失败，请稍后重试');
+  if (j.code !== 0) return { status: 'waiting', message: j.message || '等待扫码' };
+
+  const d = j.data || {};
+  if (d.code === 86101) return { status: 'waiting', message: '请使用 B 站手机客户端扫码' };
+  if (d.code === 86090) return { status: 'scanned', message: '已扫码，请在手机上确认登录' };
+  if (d.code === 86038) return { status: 'expired', message: '二维码已过期，请点击刷新' };
+  if (d.code !== 0) return { status: 'waiting', message: '等待扫码' };
+
+  // 登录成功：从 Set-Cookie 中提取凭据
+  const jar = {};
+  for (const c of getSetCookies(res)) {
+    const kv = String(c).split(';')[0];
+    const i = kv.indexOf('=');
+    if (i > 0) {
+      const k = kv.slice(0, i).trim();
+      const v = kv.slice(i + 1).trim();
+      if (k && v) jar[k] = v;
+    }
+  }
+  if (!jar.SESSDATA) return { status: 'error', message: '登录失败：未获取到登录凭据，请重试' };
+
+  const merged = { ...biliSession.cookies, ...jar };
+  const user = await biliNavUser(cookieStrFromMap(merged));
+  if (!user) return { status: 'error', message: '登录校验失败，请重试' };
+
+  biliSession = {
+    cookies: merged,
+    refreshToken: String(d.refresh_token || ''),
+    user,
+    savedAt: Date.now(),
+  };
+  saveBiliSession();
+  console.log('[bili] 用户已登录：' + user.uname + '（mid ' + user.mid + '）');
+  return { status: 'confirmed', message: '登录成功', user };
+}
+
+/* ------------------------------- Bilibili：站内 DASH 播放 ------------------------------- */
+
+const QN_DESC = {
+  127: '8K 超高清',
+  126: '杜比视界',
+  125: 'HDR 真彩',
+  120: '4K 超清',
+  116: '1080P 60帧',
+  112: '1080P+ 高码率',
+  80: '1080P 高清',
+  74: '720P 60帧',
+  64: '720P 高清',
+  32: '480P 清晰',
+  16: '360P 流畅',
+  6: '240P 极速',
+};
+
+const PLAY_TTL = 2 * 3600 * 1000;
+const PLAY_MAX = 40;
+const playSessions = new Map(); // token -> session
+const segInfoCache = new Map(); // baseUrl -> { at, info }
+
+function prunePlaySessions() {
+  const now = Date.now();
+  for (const [t, s] of playSessions) {
+    if (now - s.lastAccess > PLAY_TTL) playSessions.delete(t);
+  }
+  while (playSessions.size > PLAY_MAX) {
+    let oldestKey = null;
+    let oldestAt = Infinity;
+    for (const [t, s] of playSessions) {
+      if (s.lastAccess < oldestAt) {
+        oldestAt = s.lastAccess;
+        oldestKey = t;
+      }
+    }
+    if (!oldestKey) break;
+    playSessions.delete(oldestKey);
+  }
+  for (const [k, v] of segInfoCache) {
+    if (now - v.at > 30 * 60 * 1000) segInfoCache.delete(k);
+  }
+}
+
+/**
+ * 解析 fMP4 开头的 sidx box，得到 SegmentBase 所需的 indexRange 与 Initialization range。
+ * 典型顺序：ftyp, moov, sidx, moof, mdat
+ */
+function parseSidxInfo(buf) {
+  let off = 0;
+  while (off + 8 <= buf.length) {
+    let size = buf.readUInt32BE(off);
+    const type = buf.toString('latin1', off + 4, off + 8);
+    let header = 8;
+    if (size === 1) {
+      if (off + 16 > buf.length) break;
+      // 64 位 largesize
+      const hi = buf.readUInt32BE(off + 8);
+      const lo = buf.readUInt32BE(off + 12);
+      size = hi * 4294967296 + lo;
+      header = 16;
+    } else if (size === 0) {
+      size = buf.length - off;
+    }
+    if (size < header) break;
+    if (type === 'sidx') {
+      if (off === 0) return null; // sidx 之前没有 ftyp/moov，不合法
+      return { initRange: `0-${off - 1}`, indexRange: `${off}-${off + size - 1}` };
+    }
+    if (type === 'moof' || type === 'mdat') break;
+    off += size;
+  }
+  return null;
+}
+
+async function getSegInfo(sess, stream) {
+  if (sess.seg && sess.seg[stream.key]) return sess.seg[stream.key];
+  const cacheKey = stream.baseUrl;
+  const hit = segInfoCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) {
+    if (!sess.seg) sess.seg = {};
+    sess.seg[stream.key] = hit.info;
+    return hit.info;
+  }
+
+  const urls = [stream.baseUrl, ...(stream.backupUrl || [])];
+  for (const u of urls) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const res = await fetch(u, {
+        headers: { ...BILI_CDN_HEADERS, Range: 'bytes=0-32767' },
+        signal: ctrl.signal,
+        redirect: 'follow',
+      });
+      if (!res.ok || !res.body) {
+        try {
+          res.body && (await res.body.cancel());
+        } catch (_) {
+          /* ignore */
+        }
+        continue;
+      }
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      while (total < 32768) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(Buffer.from(value));
+          total += value.length;
+        }
+      }
+      try {
+        await reader.cancel();
+      } catch (_) {
+        /* ignore */
+      }
+      const info = parseSidxInfo(Buffer.concat(chunks));
+      if (info) {
+        if (!sess.seg) sess.seg = {};
+        sess.seg[stream.key] = info;
+        segInfoCache.set(cacheKey, { at: Date.now(), info });
+        return info;
+      }
+    } catch (_) {
+      /* 尝试下一个备用地址 */
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+function pickVideoStreams(dash) {
+  const byQn = new Map();
+  for (const v of dash.video || []) {
+    if (!v) continue;
+    const qn = Number(v.id) || 0;
+    if (!qn) continue;
+    const urls = [v.baseUrl || v.base_url, ...(v.backupUrl || v.backup_url || [])].filter(Boolean);
+    if (!urls.length) continue;
+    const codecid = Number(v.codecid) || 0;
+    // 浏览器兼容性优先：AVC(7) > HEVC(12) > AV1(13)
+    const score = codecid === 7 ? 3 : codecid === 12 ? 2 : codecid === 13 ? 1 : 0;
+    const prev = byQn.get(qn);
+    if (prev && prev.score >= score) continue;
+    byQn.set(qn, {
+      score,
+      stream: {
+        key: 'v' + qn,
+        id: qn,
+        width: Number(v.width) || 0,
+        height: Number(v.height) || 0,
+        codecs: String(v.codecs || ''),
+        codecid,
+        bandwidth: Number(v.bandwidth) || 0,
+        mime: String(v.mimeType || v.mime_type || 'video/mp4'),
+        baseUrl: urls[0],
+        backupUrl: urls.slice(1),
+      },
+    });
+  }
+  const out = {};
+  for (const [qn, item] of byQn) out['v' + qn] = item.stream;
+  return out;
+}
+
+function pickAudioStream(dash) {
+  const list = (dash.audio || [])
+    .filter((a) => a && (a.baseUrl || a.base_url))
+    .map((a) => {
+      const urls = [a.baseUrl || a.base_url, ...(a.backupUrl || a.backup_url || [])].filter(Boolean);
+      return {
+        id: Number(a.id) || 30280,
+        codecs: String(a.codecs || ''),
+        bandwidth: Number(a.bandwidth) || 0,
+        mime: String(a.mimeType || a.mime_type || 'audio/mp4'),
+        baseUrl: urls[0],
+        backupUrl: urls.slice(1),
+      };
+    })
+    .filter((a) => a.baseUrl);
+  if (!list.length) return null;
+  const mp4a = list.filter((a) => /mp4a/i.test(a.codecs)).sort((x, y) => y.bandwidth - x.bandwidth);
+  const pick = mp4a[0] || list.sort((x, y) => y.bandwidth - x.bandwidth)[0];
+  return { ...pick, key: 'a' + pick.id };
+}
+
+async function biliPlay(bvidRaw, pageRaw) {
+  const bvid = String(bvidRaw || '').trim();
+  if (!/^BV[0-9A-Za-z]{8,16}$/.test(bvid)) throw new HttpError(400, 'BAD_BVID', '视频编号无效');
+  if (!biliSession.cookies.SESSDATA) throw new HttpError(401, 'BILI_NOT_LOGGED_IN', '请先登录 B 站账号');
+  const page = Math.max(1, Math.min(parseInt(pageRaw, 10) || 1, 9999));
+  const cookie = await biliCookieHeader();
+
+  // 1. 视频信息与分 P 列表
+  const view = await biliApi('https://api.bilibili.com/x/web-interface/view?bvid=' + bvid, { cookie });
+  if (!view.j) throw new HttpError(502, 'BILI_VIEW_FAIL', '获取视频信息失败，请稍后重试');
+  if (view.j.code !== 0) {
+    const c = view.j.code;
+    if (c === -101) {
+      clearBiliSession();
+      throw new HttpError(401, 'BILI_NOT_LOGGED_IN', 'B 站登录已失效，请重新扫码登录');
+    }
+    if (c === -400 || c === -404) throw new HttpError(404, 'BILI_NOT_FOUND', '视频不存在或已被删除');
+    if (c === 62002 || c === 62004 || c === 62012) {
+      throw new HttpError(403, 'BILI_UNAVAILABLE', '该视频暂不可观看（可能为私密、付费或地区限制）');
+    }
+    throw new HttpError(502, 'BILI_VIEW_FAIL', view.j.message || '获取视频信息失败');
+  }
+
+  const info = view.j.data || {};
+  const rawPages = Array.isArray(info.pages) ? info.pages : [];
+  const pages = rawPages.map((p) => ({
+    page: Number(p.page) || 0,
+    cid: Number(p.cid) || 0,
+    part: String(p.part || ''),
+    duration: Number(p.duration) || 0,
+  }));
+  const selected = pages.find((p) => p.page === page) || (page === 1 ? pages[0] : null);
+  if (!selected || !selected.cid) throw new HttpError(404, 'BILI_PAGE_NOT_FOUND', '找不到对应的分 P');
+
+  // 2. 播放地址（DASH）
+  const playUrl =
+    'https://api.bilibili.com/x/player/playurl?bvid=' +
+    encodeURIComponent(bvid) +
+    '&cid=' +
+    selected.cid +
+    '&qn=127&fnval=4048&fnver=0&fourk=1&platform=pc&high_quality=1';
+  const play = await biliApi(playUrl, { cookie });
+  if (!play.j) throw new HttpError(502, 'BILI_PLAY_FAIL', '获取播放地址失败，请稍后重试');
+  if (play.j.code === -101) {
+    clearBiliSession();
+    throw new HttpError(401, 'BILI_NOT_LOGGED_IN', 'B 站登录已失效，请重新扫码登录');
+  }
+  if (play.j.code !== 0) {
+    const c = play.j.code;
+    if (c === 87007 || c === 87008) {
+      throw new HttpError(403, 'BILI_CHARGE', '该视频为充电专属内容，暂不支持站内播放');
+    }
+    throw new HttpError(502, 'BILI_PLAY_FAIL', play.j.message || `获取播放地址失败（${c}）`);
+  }
+
+  const d = play.j.data || {};
+  const dash = d.dash;
+  if (!dash || !Array.isArray(dash.video) || !dash.video.length) {
+    throw new HttpError(502, 'BILI_PLAY_FAIL', '该视频暂不支持站内播放（可能是付费、充电或地区限制内容）');
+  }
+
+  const videos = pickVideoStreams(dash);
+  const audio = pickAudioStream(dash);
+  const keys = Object.keys(videos).sort((a, b) => videos[b].id - videos[a].id);
+  if (!keys.length || !audio) {
+    throw new HttpError(502, 'BILI_PLAY_FAIL', '该视频暂不支持站内播放（未获取到可用的音视频流）');
+  }
+
+  // 画质中文名：优先使用接口返回的 accept_description
+  const acceptDesc = {};
+  const aq = Array.isArray(d.accept_quality) ? d.accept_quality : [];
+  const ad = Array.isArray(d.accept_description) ? d.accept_description : [];
+  aq.forEach((q, i) => {
+    acceptDesc[Number(q)] = String(ad[i] || '');
+  });
+  for (const k of keys) {
+    const v = videos[k];
+    v.desc = acceptDesc[v.id] || QN_DESC[v.id] || (v.height ? v.height + 'P' : '清晰度 ' + v.id);
+  }
+
+  // 默认画质：1080P（80）优先，否则选最高可用
+  const defaultQuality = videos['v80'] ? 'v80' : keys[0];
+
+  const token = crypto.randomBytes(16).toString('hex');
+  const sess = {
+    token,
+    bvid,
+    cid: selected.cid,
+    page: selected.page,
+    title: String(info.title || ''),
+    owner: String((info.owner && info.owner.name) || ''),
+    cover: String(info.pic || ''),
+    duration: Number(info.duration) || selected.duration || 0,
+    pages,
+    video: videos,
+    audio,
+    defaultQuality,
+    seg: {},
+    createdAt: Date.now(),
+    lastAccess: Date.now(),
+  };
+  playSessions.set(token, sess);
+  prunePlaySessions();
+
+  const publicVideo = keys.map((k) => {
+    const v = videos[k];
+    return {
+      key: v.key,
+      id: v.id,
+      desc: v.desc,
+      width: v.width,
+      height: v.height,
+      codecs: v.codecs,
+      bandwidth: v.bandwidth,
+      mime: v.mime,
+    };
+  });
+
+  return {
+    token,
+    bvid,
+    cid: sess.cid,
+    page: sess.page,
+    title: sess.title,
+    owner: sess.owner,
+    cover: sess.cover,
+    duration: sess.duration,
+    pages,
+    video: publicVideo,
+    audio: { key: audio.key, codecs: audio.codecs, bandwidth: audio.bandwidth, mime: audio.mime },
+    defaultQuality,
+  };
+}
+
+function xmlEsc(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildMpd(token, sess, v, a, segV, segA) {
+  const dur = Math.max(1, Math.ceil(Number(sess.duration) || 1));
+  const base = `/api/bili/stream/${token}/`;
+  const w = v.width || 1920;
+  const h = v.height || 1080;
+  return (
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT${dur}S" minBufferTime="PT2S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">\n` +
+    '  <Period id="0" start="PT0S">\n' +
+    `    <AdaptationSet id="0" contentType="video" mimeType="video/mp4" segmentAlignment="true" startWithSAP="1" maxWidth="${w}" maxHeight="${h}">\n` +
+    `      <Representation id="${xmlEsc(v.key)}" mimeType="video/mp4" codecs="${xmlEsc(v.codecs)}" width="${w}" height="${h}" bandwidth="${v.bandwidth || 1000000}" sar="1:1">\n` +
+    `        <BaseURL>${base}${xmlEsc(v.key)}</BaseURL>\n` +
+    `        <SegmentBase indexRange="${segV.indexRange}" timescale="1000">\n` +
+    `          <Initialization range="${segV.initRange}"/>\n` +
+    '        </SegmentBase>\n' +
+    '      </Representation>\n' +
+    '    </AdaptationSet>\n' +
+    '    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4" segmentAlignment="true" startWithSAP="1" lang="und">\n' +
+    `      <Representation id="${xmlEsc(a.key)}" mimeType="audio/mp4" codecs="${xmlEsc(a.codecs)}" bandwidth="${a.bandwidth || 128000}" audioSamplingRate="48000">\n` +
+    `        <BaseURL>${base}${xmlEsc(a.key)}</BaseURL>\n` +
+    `        <SegmentBase indexRange="${segA.indexRange}" timescale="1000">\n` +
+    `          <Initialization range="${segA.initRange}"/>\n` +
+    '        </SegmentBase>\n' +
+    '      </Representation>\n' +
+    '    </AdaptationSet>\n' +
+    '  </Period>\n' +
+    '</MPD>\n'
+  );
+}
+
+async function serveMpd(req, res, url, token) {
+  const sess = playSessions.get(token);
+  if (!sess || Date.now() - sess.lastAccess > PLAY_TTL) {
+    if (sess) playSessions.delete(token);
+    throw new HttpError(404, 'SESSION_EXPIRED', '播放会话已过期，请重新打开视频');
+  }
+  let q = String(url.searchParams.get('q') || '').trim();
+  if (!/^v\d{2,3}$/.test(q) || !sess.video[q]) q = sess.defaultQuality;
+  const v = sess.video[q];
+  const a = sess.audio;
+  if (!v || !a) throw new HttpError(404, 'NO_QUALITY', '所选清晰度不可用');
+
+  const [segV, segA] = await Promise.all([getSegInfo(sess, v), getSegInfo(sess, a)]);
+  if (!segV || !segA) throw new HttpError(502, 'BILI_SEG_FAIL', '获取视频分片信息失败，请稍后重试');
+
+  sess.lastAccess = Date.now();
+  const xml = buildMpd(token, sess, v, a, segV, segA);
+  res.writeHead(200, {
+    ...securityHeaders(req),
+    'Content-Type': 'application/dash+xml; charset=utf-8',
+    'Content-Length': Buffer.byteLength(xml),
+    'Cache-Control': 'no-store',
+  });
+  res.end(req.method === 'HEAD' ? undefined : xml);
+}
+
+async function proxyBiliStream(req, res, token, key) {
+  const sess = playSessions.get(token);
+  if (!sess || Date.now() - sess.lastAccess > PLAY_TTL) {
+    if (sess) playSessions.delete(token);
+    throw new HttpError(404, 'SESSION_EXPIRED', '播放会话已过期，请重新打开视频');
+  }
+  const stream = sess.video[key] || (sess.audio && sess.audio.key === key ? sess.audio : null);
+  if (!stream) throw new HttpError(404, 'NO_STREAM', '所选清晰度不存在');
+  sess.lastAccess = Date.now();
+
+  const range = String(req.headers.range || '').trim();
+  const safeRange = /^bytes=\d*-\d*$/.test(range) ? range : '';
+  const headers = { ...BILI_CDN_HEADERS };
+  if (safeRange) headers.Range = safeRange;
+
+  const urls = [stream.baseUrl, ...(stream.backupUrl || [])];
+  const ctrl = new AbortController();
+  let clientGone = false;
+  const onClose = () => {
+    clientGone = true;
+    ctrl.abort();
+  };
+  res.on('close', onClose);
+
+  let upstream = null;
+  for (const u of urls) {
+    if (clientGone) break;
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const r = await fetch(u, { headers, signal: ctrl.signal, redirect: 'follow' });
+      clearTimeout(timer);
+      if (r.status === 200 || r.status === 206) {
+        upstream = r;
+        break;
+      }
+      try {
+        r.body && (await r.body.cancel());
+      } catch (_) {
+        /* ignore */
+      }
+    } catch (_) {
+      clearTimeout(timer);
+      if (clientGone) break;
+    }
+  }
+
+  if (!upstream) {
+    res.off('close', onClose);
+    if (clientGone || res.writableEnded) return;
+    throw new HttpError(502, 'BILI_CDN_FAIL', '视频流加载失败，请稍后重试');
+  }
+
+  const out = {
+    ...securityHeaders(req),
+    'Content-Type': stream.mime || 'application/octet-stream',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=600',
+  };
+  for (const h of ['content-length', 'content-range', 'last-modified', 'etag']) {
+    const val = upstream.headers.get(h);
+    if (val) out[h] = val;
+  }
+
+  res.writeHead(upstream.status, out);
+  if (req.method === 'HEAD') {
+    try {
+      upstream.body && (await upstream.body.cancel());
+    } catch (_) {
+      /* ignore */
+    }
+    res.off('close', onClose);
+    res.end();
+    return;
+  }
+  if (!upstream.body) {
+    res.off('close', onClose);
+    res.end();
+    return;
+  }
+
+  const nodeStream = Readable.fromWeb(upstream.body);
+  nodeStream.on('error', () => {
+    try {
+      res.destroy();
+    } catch (_) {
+      /* ignore */
+    }
+  });
+  res.on('close', () => {
+    try {
+      nodeStream.destroy();
+    } catch (_) {
+      /* ignore */
+    }
+  });
+  nodeStream.pipe(res);
+}
+
+/* ------------------------------- YouTube ------------------------------- */
 
 function ytError(res, j) {
   const err = (j && j.error) || {};
@@ -264,9 +1307,17 @@ function ytError(res, j) {
     return new HttpError(403, 'YT_API_DISABLED', '请先在 Google Cloud 项目中启用 YouTube Data API v3');
   }
   if (res.status === 403 && /ipRefererBlocked/i.test(reason)) {
-    return new HttpError(403, 'YT_KEY_RESTRICTED', 'API Key 设置了来源限制：请在 Google Cloud 中把本站域名加入允许列表，或移除该限制');
+    return new HttpError(
+      403,
+      'YT_KEY_RESTRICTED',
+      'API Key 设置了来源限制：请在 Google Cloud 中把本站域名加入允许列表，或移除该限制'
+    );
   }
-  return new HttpError(502, 'YT_ERROR', 'YouTube 搜索失败' + (msg ? `：${msg.slice(0, 120)}` : `（HTTP ${res.status}）`));
+  return new HttpError(
+    502,
+    'YT_ERROR',
+    'YouTube 搜索失败' + (msg ? `：${msg.slice(0, 120)}` : `（HTTP ${res.status}）`)
+  );
 }
 
 function mapYtItem(it, detail) {
@@ -327,7 +1378,9 @@ async function searchYoutube(q, pageToken, key) {
   if (!res.ok) throw ytError(res, j);
 
   const rawItems = Array.isArray(j.items) ? j.items : [];
-  const ids = rawItems.map((it) => it && it.id && it.id.videoId).filter((id) => /^[A-Za-z0-9_-]{11}$/.test(String(id || '')));
+  const ids = rawItems
+    .map((it) => it && it.id && it.id.videoId)
+    .filter((id) => /^[A-Za-z0-9_-]{11}$/.test(String(id || '')));
 
   // 补充时长 / 播放量（videos.list 仅消耗 1 单位配额）
   const details = {};
@@ -365,37 +1418,137 @@ async function searchYoutube(q, pageToken, key) {
   };
 }
 
-/* ------------------------------- 路由 ------------------------------- */
+/* ------------------------------- API 路由 ------------------------------- */
 
-async function handleApi(req, res, url) {
+async function handleApi(req, res, url, ip) {
   const pathname = url.pathname;
+  const method = req.method;
+
+  /* -------- 公开接口 -------- */
 
   if (pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, time: new Date().toISOString() });
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    return sendJson(req, res, 200, { ok: true, time: new Date().toISOString() });
+  }
+
+  if (pathname === '/api/auth/status') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    return sendJson(req, res, 200, { authed: isAuthed(req), bili: biliPublicState() });
+  }
+
+  if (pathname === '/api/auth/login') {
+    if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    requireSameOrigin(req);
+    rateLimit('login', ip, 20, 10 * 60 * 1000);
+
+    const wait = loginLockRemaining(ip);
+    if (wait > 0) {
+      throw new HttpError(429, 'LOGIN_LOCKED', `密码错误次数过多，请 ${Math.ceil(wait / 60)} 分钟后再试`, {
+        'Retry-After': String(wait),
+      });
+    }
+
+    const body = await readJson(req, 2048);
+    const pw = String(body.password || '');
+    if (!pw || pw.length > 200 || !verifyPassword(pw)) {
+      await sleep(350);
+      const f = recordLoginFail(ip);
+      if (f.lockedUntil && f.lockedUntil > Date.now()) {
+        throw new HttpError(429, 'LOGIN_LOCKED', '密码错误次数过多，请 15 分钟后再试', {
+          'Retry-After': String(Math.ceil(FAIL_LOCK / 1000)),
+        });
+      }
+      const left = Math.max(0, FAIL_MAX - f.count);
+      throw new HttpError(401, 'BAD_PASSWORD', `访问密码不正确（还可尝试 ${left} 次）`);
+    }
+
+    clearLoginFails(ip);
+    const token = signSession(AUTH_TTL_MS);
+    return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, token, Math.floor(AUTH_TTL_MS / 1000)) });
+  }
+
+  /* -------- 以下接口均需登录 -------- */
+
+  if (!isAuthed(req)) throw new HttpError(401, 'UNAUTHORIZED', '请先输入访问密码');
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') {
+    throw new HttpError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法');
+  }
+  if (method === 'POST') requireSameOrigin(req);
+
+  // 播放流代理（dash.js 会发出较多 Range 请求，单独限速）
+  let m;
+  if ((m = /^\/api\/bili\/stream\/([a-f0-9]{32})\/(v\d{2,3}|a\d{3,6})$/.exec(pathname))) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    rateLimit('stream', ip, 1200, 60 * 1000);
+    return proxyBiliStream(req, res, m[1], m[2]);
+  }
+
+  if ((m = /^\/api\/bili\/mpd\/([a-f0-9]{32})\.mpd$/.exec(pathname))) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    rateLimit('mpd', ip, 120, 60 * 1000);
+    return serveMpd(req, res, url, m[1]);
+  }
+
+  rateLimit('api', ip, 600, 60 * 1000);
+
+  if (pathname === '/api/auth/logout') {
+    if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, '', 0) });
   }
 
   if (pathname === '/api/search') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
     const q = cleanQuery(url.searchParams.get('q'));
     const source = url.searchParams.get('source') || 'bilibili';
     if (source !== 'bilibili') throw new HttpError(400, 'BAD_SOURCE', '不支持的搜索源');
     const page = Math.min(Math.max(parseInt(url.searchParams.get('page'), 10) || 1, 1), 50);
     const data = await searchBilibili(q, page);
-    return sendJson(res, 200, data);
+    return sendJson(req, res, 200, data);
   }
 
   if (pathname === '/api/youtube') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
     const q = cleanQuery(url.searchParams.get('q'));
     const token = String(url.searchParams.get('pageToken') || '').slice(0, 512);
     const key = String(req.headers['x-yt-key'] || '').trim().slice(0, 128) || ENV_YT_KEY;
     if (!key) throw new HttpError(400, 'NO_YT_KEY', '未配置 YouTube API Key');
     const data = await searchYoutube(q, token, key);
-    return sendJson(res, 200, data);
+    return sendJson(req, res, 200, data);
+  }
+
+  if (pathname === '/api/bili/qr/start') {
+    if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    rateLimit('bili-qr', ip, 12, 60 * 1000);
+    const data = await biliQrStart();
+    return sendJson(req, res, 200, data);
+  }
+
+  if (pathname === '/api/bili/qr/poll') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    rateLimit('bili-poll', ip, 120, 60 * 1000);
+    const key = String(url.searchParams.get('key') || '');
+    const data = await biliQrPoll(key);
+    return sendJson(req, res, 200, data);
+  }
+
+  if (pathname === '/api/bili/logout') {
+    if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    clearBiliSession();
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  if (pathname === '/api/bili/play') {
+    if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 POST 请求');
+    rateLimit('bili-play', ip, 60, 60 * 1000);
+    const body = await readJson(req, 4096);
+    const data = await biliPlay(body.bvid, body.p);
+    return sendJson(req, res, 200, data);
   }
 
   throw new HttpError(404, 'NOT_FOUND', '接口不存在');
 }
 
-/* ------------------------------ 静态资源 ------------------------------ */
+/* ------------------------------- 静态资源 ------------------------------- */
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -411,11 +1564,18 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
   '.webmanifest': 'application/manifest+json',
+  '.map': 'application/json; charset=utf-8',
 };
+
+const LOGIN_FILES = new Set(['/login.html', '/login.js', '/login.css']);
 
 function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Allow: 'GET, HEAD' });
+    res.writeHead(405, {
+      ...securityHeaders(req),
+      'Content-Type': 'text/plain; charset=utf-8',
+      Allow: 'GET, HEAD',
+    });
     res.end('Method Not Allowed');
     return;
   }
@@ -428,76 +1588,158 @@ function serveStatic(req, res, url) {
     res.end('Bad Request');
     return;
   }
+  if (pathname.includes('\0')) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+    return;
+  }
 
   if (pathname === '/') pathname = '/index.html';
 
+  const authed = isAuthed(req);
+  if (LOGIN_FILES.has(pathname)) {
+    if (authed) {
+      redirect(res, '/');
+      return;
+    }
+  } else if (!authed) {
+    // 未登录：除登录页资源与 favicon 外，一律跳转到登录页
+    if (pathname !== '/favicon.svg') {
+      redirect(res, '/login.html');
+      return;
+    }
+  }
+
+  // 禁止访问隐藏文件
+  if (pathname.split('/').some((seg) => seg.startsWith('.') && seg.length > 1)) {
+    res.writeHead(404, { ...securityHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+    return;
+  }
+
   const filePath = path.normalize(path.join(PUBLIC_DIR, pathname));
   if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(403, { ...securityHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Forbidden');
     return;
   }
 
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(404, { ...securityHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not Found');
       return;
     }
 
     const ext = path.extname(filePath).toLowerCase();
     const type = MIME[ext] || 'application/octet-stream';
-    const isHtml = ext === '.html';
-    const headers = {
+    const inVendor = filePath.startsWith(path.join(PUBLIC_DIR, 'vendor') + path.sep);
+    const cacheControl = ext === '.html' ? 'no-cache' : inVendor ? 'public, max-age=86400' : 'public, max-age=300';
+
+    res.writeHead(200, {
+      ...securityHeaders(req),
       'Content-Type': type,
       'Content-Length': stat.size,
-      'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=300',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'strict-origin-when-cross-origin',
-    };
-
-    res.writeHead(200, headers);
+      'Cache-Control': cacheControl,
+    });
     if (req.method === 'HEAD') {
       res.end();
       return;
     }
-    fs.createReadStream(filePath).pipe(res);
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      try {
+        res.destroy();
+      } catch (_) {
+        /* ignore */
+      }
+    });
+    stream.pipe(res);
   });
 }
 
 /* ------------------------------- 启动 ------------------------------- */
 
-const server = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    if (url.pathname.startsWith('/api/')) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED', message: '仅支持 GET 请求' } });
-      }
-      await handleApi(req, res, url);
-      return;
-    }
-    serveStatic(req, res, url);
-  } catch (err) {
-    if (res.headersSent) {
-      try {
-        res.end();
-      } catch (_) {
-        /* ignore */
-      }
-      return;
-    }
-    const isHttp = err instanceof HttpError;
-    if (!isHttp) console.error('[internal error]', req.method, req.url, err);
-    sendJson(res, isHttp ? err.status : 500, {
-      error: {
-        code: isHttp ? err.code : 'INTERNAL',
-        message: isHttp ? err.message : '服务器内部错误，请稍后重试',
-      },
-    });
-  }
-});
+function start() {
+  initAuth();
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  loadBiliSession();
+  setInterval(prunePlaySessions, 10 * 60 * 1000).unref();
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`VidSeek is running at http://localhost:${PORT}`);
-});
+  const server = http.createServer(async (req, res) => {
+    const ip = clientIp(req);
+    try {
+      let url;
+      try {
+        url = new URL(req.url, 'http://localhost');
+      } catch (_) {
+        throw new HttpError(400, 'BAD_REQUEST', '请求地址无效');
+      }
+      if (url.pathname.startsWith('/api/')) {
+        await handleApi(req, res, url, ip);
+        return;
+      }
+      serveStatic(req, res, url);
+    } catch (err) {
+      if (res.headersSent) {
+        try {
+          res.end();
+        } catch (_) {
+          /* ignore */
+        }
+        return;
+      }
+      const isHttp = err instanceof HttpError;
+      if (!isHttp) console.error('[internal error]', req.method, req.url, err);
+      sendJson(
+        req,
+        res,
+        isHttp ? err.status : 500,
+        {
+          error: {
+            code: isHttp ? err.code : 'INTERNAL',
+            message: isHttp ? err.message : '服务器内部错误，请稍后重试',
+          },
+        },
+        isHttp && err.headers ? err.headers : undefined
+      );
+    }
+  });
+
+  server.headersTimeout = 20000;
+  server.requestTimeout = 60000;
+  server.keepAliveTimeout = 65000;
+
+  server.on('clientError', (err, socket) => {
+    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  });
+
+  process.on('unhandledRejection', (err) => {
+    console.error('[unhandledRejection]', err && err.stack ? err.stack : err);
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`VidSeek v2 is running at http://localhost:${PORT}`);
+  });
+  return server;
+}
+
+module.exports = {
+  initAuth,
+  loadBiliSession,
+  handleApi,
+  serveStatic,
+  securityHeaders,
+  isAuthed,
+  signSession,
+  verifyPassword,
+  parseSidxInfo,
+  buildMpd,
+  getSegInfo,
+  playSessions,
+  setBiliSession: (s) => { biliSession = s; },
+  biliPublicState,
+};
+
+if (require.main === module) start();
+

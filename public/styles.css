@@ -902,3 +902,100 @@ input { font-family: inherit; }
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }
   .card { animation: none; }
 }
+
+/* ------------------------------ 账号与站内播放（v2） ------------------------------ */
+
+[hidden] { display: none !important; }
+
+.bili-account { gap: 8px; }
+.bili-account .ico { font-size: 16px; }
+.bili-account.logged-in { color: var(--text); border-color: rgba(251, 114, 153, 0.45); background: rgba(251, 114, 153, 0.1); }
+.bili-avatar { width: 22px; height: 22px; border-radius: 50%; object-fit: cover; border: 1px solid rgba(251, 114, 153, 0.6); flex: none; }
+#bili-account-text { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar-actions { display: flex; align-items: center; gap: 8px; }
+
+/* 播放器内的原生 video */
+.player-frame .player-native { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+.player-native video { position: absolute; inset: 0; width: 100%; height: 100%; display: block; background: #000; outline: none; }
+.player-status {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  display: inline-flex; align-items: center; gap: 9px;
+  max-width: 86%; padding: 9px 16px;
+  font-size: 13px; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: rgba(8, 10, 16, 0.82); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 999px;
+  pointer-events: none;
+}
+.player-status .spinner { display: none; width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.25); border-top-color: #fff; animation: vs-spin 0.8s linear infinite; }
+.player-status.with-spinner .spinner { display: inline-block; }
+@keyframes vs-spin { to { transform: rotate(360deg); } }
+
+/* 清晰度选择条 */
+.quality-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 10px 18px 0; padding: 9px 12px;
+  background: rgba(255, 255, 255, 0.035); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.quality-label { flex: none; font-size: 12px; font-weight: 600; color: var(--text-3); letter-spacing: 0.4px; }
+.quality-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.quality-btn {
+  padding: 5px 11px; font-size: 12.5px; color: var(--text-2);
+  background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border); border-radius: 999px;
+  transition: background 0.16s var(--ease), color 0.16s var(--ease), border-color 0.16s var(--ease);
+}
+.quality-btn:hover { color: var(--text); border-color: var(--border-strong); }
+.quality-btn.active { color: #fff; font-weight: 600; background: linear-gradient(135deg, rgba(124, 108, 255, 0.92), rgba(251, 114, 153, 0.86)); border-color: transparent; }
+.quality-only { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.quality-tip { margin-left: auto; font-size: 11.5px; color: var(--text-3); }
+
+.link-btn { margin: 0 2px; padding: 0; font-size: inherit; color: #a99fff; background: none; border: 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.link-btn:hover { color: #c5bdff; }
+
+/* B站扫码登录弹层 */
+.login-panel {
+  position: relative; z-index: 1;
+  width: min(420px, 100%);
+  max-height: calc(100vh - 2 * clamp(10px, 3vw, 32px));
+  overflow-y: auto;
+  background: #101522; border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  transform: translateY(14px) scale(0.985); transition: transform 0.26s var(--ease);
+  scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+.modal.open .login-panel { transform: none; }
+.login-body { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 20px 22px 22px; }
+.qr-box {
+  position: relative; width: 216px; height: 216px; padding: 10px;
+  background: #fff; border-radius: 16px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.qr-code { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; transition: opacity 0.2s; }
+.qr-code svg { width: 100%; height: 100%; display: block; }
+.qr-box.scanned .qr-code { opacity: 0.3; }
+.qr-mask {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  padding: 16px; font-size: 13px; font-weight: 600; line-height: 1.5; text-align: center; color: #fff;
+  background: rgba(10, 12, 18, 0.84); border: 0; border-radius: 16px; cursor: pointer;
+}
+.qr-mask:hover { background: rgba(10, 12, 18, 0.9); }
+.qr-status { margin: 0; min-height: 22px; font-size: 13.5px; color: var(--text-2); text-align: center; }
+.qr-status.ok { color: var(--green); }
+.qr-status.warn { color: var(--amber); }
+.qr-status.err { color: #ff8a8a; }
+.qr-status.info { color: #a99fff; }
+.login-note { margin: 0; font-size: 12px; line-height: 1.7; color: var(--text-3); text-align: center; }
+.login-note strong { color: var(--text-2); }
+.login-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.login-user {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px;
+  background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.login-user-avatar { width: 44px; height: 44px; flex: none; border-radius: 50%; object-fit: cover; border: 1px solid rgba(251, 114, 153, 0.5); }
+.login-user-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.login-user-info strong { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.login-user-info span { font-size: 12px; color: var(--text-2); }
+
+@media (max-width: 640px) {
+  #bili-account-text { display: none; }
+  .quality-bar { margin: 8px 12px 0; }
+  .quality-tip { margin-left: 0; width: 100%; }
+  .login-body { padding: 16px 16px 18px; }
+}
