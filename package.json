@@ -1,0 +1,13 @@
+{
+  "name": "vidseek",
+  "version": "1.0.0",
+  "private": true,
+  "description": "VidSeek - B站 & YouTube 双站视频搜索（官方播放器嵌入）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
