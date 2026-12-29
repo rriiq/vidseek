@@ -1115,57 +1115,7 @@
     toast('已切换至 ' + (desc || key));
   }
 
-  function startYoutubePlay(item) {
-    var seq = ++player.seq;
-    player.mode = 'native';
-    player.source = 'youtube';
-    player.item = item;
-    theaterFrame.hidden = true;
-    theaterFrame.src = 'about:blank';
-    playerNative.hidden = false;
-    qualityBar.hidden = true;
-    qualityOptions.replaceChildren();
-    showPlayerStatus('正在获取 YouTube 播放流…', true);
-    setQualityHint('<strong>站内直接播放：</strong>正在通过 VidSeek 服务器获取 YouTube 视频流，无需登录或跳转。');
-
-    apiJson('/api/yt/play?id=' + encodeURIComponent(item.id)).then(function (r) {
-      if (seq !== player.seq) return;
-      if (!r.res.ok || !r.data || r.data.error) {
-        throw new Error((r.data && r.data.error && r.data.error.message) || '获取 YouTube 播放流失败');
-      }
-      player.token = r.data.token;
-      player.mpdBase = '/api/yt/mpd/';
-      player.videoList = r.data.video || [];
-      if (r.data.mode === 'progressive') {
-        qualityBar.hidden = true;
-        theaterVideo.onerror = function () {
-          if (player.seq !== seq) return;
-          teardownPlayer();
-          showEmbed(item, '<strong>YouTube 流加载失败：</strong>已切换为官方嵌入播放器。');
-        };
-        playerNative.src = '/api/yt/stream/' + encodeURIComponent(player.token) + '/p0';
-        setQualityHint('<strong>站内直接播放：</strong>已通过服务器代理加载 YouTube 视频流，无需登录或跳转。');
-        hidePlayerStatus();
-        try {
-          var pr = theaterVideo.play();
-          if (pr && typeof pr.catch === 'function') pr.catch(function () { hidePlayerStatus(); });
-        } catch (e) { hidePlayerStatus(); }
-        return;
-      }
-      var qKey = r.data.defaultQuality || (player.videoList[0] && player.videoList[0].key);
-      if (!qKey) throw new Error('没有可用的清晰度');
-      renderQualityOptions();
-      setQualityHint('<strong>站内直接播放：</strong>正在加载 YouTube 视频，可在上方切换清晰度，无需登录或跳转。');
-      initDash(seq, qKey, 0, false);
-    }).catch(function (err) {
-      if (seq !== player.seq) return;
-      teardownPlayer();
-      showEmbed(item, '<strong>YouTube 站内直连暂不可用：</strong>' + esc((err && err.message) || '播放失败') + '，已切换为官方嵌入播放器。');
-    });
-  }
-
   function startNativePlay(item) {
-    if (item && item.source === 'youtube') return startYoutubePlay(item);
     var seq = ++player.seq;
     player.mode = 'native';
     player.source = 'bilibili';
@@ -1274,7 +1224,7 @@
         showEmbed(item, '<strong>站内 1080P 高清：</strong>请 ' + biliLoginButtonHtml() + '（扫码确认），无需跳转 B站即可在站内播放高清画质。未登录时使用官方嵌入播放器。');
       }
     } else {
-      startNativePlay(item);
+      showEmbed(item, '<strong>站内播放：</strong>使用 YouTube 官方嵌入播放器，沿用浏览器中的 YouTube 登录态，无需跳转即可在站内直接观看。');
     }
 
     var multi = theater.list.length > 1;

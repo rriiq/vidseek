@@ -59,7 +59,7 @@ PORT=8080 SITE_PASSWORD=你的密码 node server.js
 | YouTube 搜索 | 服务端代理官方 `YouTube Data API v3`（`search.list` + `videos.list`），Key 由前端请求头 `x-yt-key` 传入或环境变量提供（在后台「YouTube 设置」中填写，仅存浏览器 localStorage） |
 | B站扫码登录 | 管理员后台展示二维码（`passport-login/web/qrcode/generate`），每 2 秒轮询确认状态；成功后提取 `SESSDATA` 等 Cookie，AES-256-GCM 加密落盘到 `data/bili.enc` |
 | B站站内高清播放 | `x/web-interface/view` + `x/player/playurl`（DASH/fMP4）→ 服务端生成单 Representation 的 MPD（`SegmentBase` + `sidx` 解析）→ 前端 dash.js 播放，音视频流经同源代理转发且支持 Range 拖动；可在播放器下方切换清晰度 |
-| YouTube 播放 | `youtube-nocookie.com/embed`（附 `origin` 参数）官方隐私嵌入播放器，使用浏览器中已登录的 Google/YouTube 账号权限；API Key 仅用于搜索，不能解除 YouTube 登录验证 |
+| YouTube 播放 | 站内播放弹层加载 `www.youtube.com/embed`（附 `origin` 参数）官方嵌入播放器：浏览器直连 YouTube 并携带已登录的 Google/YouTube Cookie（不经过本站服务器），因此无需跳转即可站内高清播放；API Key 仅用于搜索 |
 | 分页 | 「加载更多」：B站按页翻页，YouTube 按 `nextPageToken` 翻页 |
 
 ### 画质说明

@@ -1446,7 +1446,7 @@ function mapYtItem(it, detail) {
     author: cleanText(dsn.channelTitle || sn.channelTitle),
     cover,
     url: 'https://www.youtube.com/watch?v=' + id,
-    embed: 'https://www.youtube-nocookie.com/embed/' + id + '?rel=0&modestbranding=1&playsinline=1',
+    embed: 'https://www.youtube.com/embed/' + id + '?rel=0&modestbranding=1&playsinline=1',
     duration,
     durationText: '',
     views: Number(stats.viewCount) || 0,
