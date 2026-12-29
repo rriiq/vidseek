@@ -1596,6 +1596,15 @@ function ytFormatUrl(f) {
   return '';
 }
 
+function ytRangeStr(r) {
+  if (!r) return '';
+  if (typeof r === 'string') return r;
+  if (typeof r === 'object' && r.start !== undefined && r.end !== undefined) {
+    return String(r.start) + '-' + String(r.end);
+  }
+  return '';
+}
+
 function ytParseFormat(f, keyPrefix) {
   const url = ytFormatUrl(f);
   if (!url) return null;
@@ -1617,8 +1626,8 @@ function ytParseFormat(f, keyPrefix) {
     width,
     height,
     qualityLabel: String(f.qualityLabel || ''),
-    initRange: f.initRange || '',
-    indexRange: f.indexRange || '',
+    initRange: ytRangeStr(f.initRange),
+    indexRange: ytRangeStr(f.indexRange),
     contentLength: Number(f.contentLength) || 0,
     isProgressive: /^video\//.test(mime) && (Boolean(f.audioChannels) || /mp4a|opus|vorbis/i.test(codecs) || itag === 18),
     isVideo: /^video\//.test(mime),
@@ -1877,7 +1886,7 @@ async function handleApi(req, res, url, ip) {
 
   // 播放流代理（dash.js 会发出较多 Range 请求，单独限速）
   let m;
-  if ((m = /^\/api\/(bili|yt)\/stream\/([a-f0-9]{32})\/(v\d{2,3}|a\d{3,6}|yt\d+_\d+|a0|p0)$/.exec(pathname))) {
+  if ((m = /^\/api\/(bili|yt)\/stream\/([a-f0-9]{32})\/(v\d{2,4}|a\d{3,6}|yt\d+_\d+|a0|p0)$/.exec(pathname))) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
     rateLimit('stream', ip, 1200, 60 * 1000);
     return proxyBiliStream(req, res, m[2], m[3]);
