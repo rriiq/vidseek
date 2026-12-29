@@ -986,7 +986,11 @@
     qualityBar.hidden = true;
     playerNative.hidden = true;
     theaterFrame.hidden = false;
-    theaterFrame.src = item.embed;
+    var src = item.embed;
+    if (item.source === 'youtube') {
+      src += '&origin=' + encodeURIComponent(location.origin);
+    }
+    theaterFrame.src = src;
     setQualityHint(hintHtml);
   }
 
@@ -1208,7 +1212,7 @@
         showEmbed(item, '<strong>站内 1080P 高清：</strong>请 ' + biliLoginButtonHtml() + '（扫码确认），无需跳转 B站即可在站内播放高清画质。未登录时使用官方嵌入播放器。');
       }
     } else {
-      showEmbed(item, '<strong>高清画质：</strong>播放器会使用你浏览器中的 YouTube 登录状态，<strong>登录后点播放器右下角齿轮即可选择 1080P / 4K</strong>。');
+      showEmbed(item, '<strong>YouTube 播放：</strong>使用官方隐私嵌入播放器。若播放器提示登录，请先在浏览器登录 Google 账号（账号凭据不经过本站），刷新后再播放即可选 1080P / 4K；API Key 仅用于搜索，无法解除 YouTube 的登录验证。');
     }
 
     var multi = theater.list.length > 1;

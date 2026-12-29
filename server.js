@@ -1395,7 +1395,7 @@ function ytError(res, j) {
   const msg = String(err.message || '');
 
   if (res.status === 400 && (/keyInvalid/i.test(reason) || /API key not valid/i.test(msg))) {
-    return new HttpError(400, 'YT_KEY_INVALID', 'YouTube API Key 无效，请在「设置」中检查或重新填写');
+    return new HttpError(400, 'YT_KEY_INVALID', 'YouTube API Key 无效，请检查服务器环境变量 YOUTUBE_API_KEY 或管理员后台填写的 Key');
   }
   if (res.status === 403 && /quotaExceeded|dailyLimitExceeded|rateLimitExceeded/i.test(reason)) {
     return new HttpError(429, 'YT_QUOTA', 'YouTube API 今日配额已用完，请明天再试，或换一个 API Key');
@@ -1407,7 +1407,7 @@ function ytError(res, j) {
     return new HttpError(
       403,
       'YT_KEY_RESTRICTED',
-      'API Key 设置了来源限制：请在 Google Cloud 中把本站域名加入允许列表，或移除该限制'
+      'API Key 设置了来源/IP 限制：服务器调用不带 Referer，请在 Google Cloud 中把本站服务器出口 IP 加入允许列表'
     );
   }
   return new HttpError(
@@ -1436,7 +1436,7 @@ function mapYtItem(it, detail) {
     author: cleanText(dsn.channelTitle || sn.channelTitle),
     cover,
     url: 'https://www.youtube.com/watch?v=' + id,
-    embed: 'https://www.youtube.com/embed/' + id + '?rel=0&modestbranding=1&playsinline=1',
+    embed: 'https://www.youtube-nocookie.com/embed/' + id + '?rel=0&modestbranding=1&playsinline=1',
     duration,
     durationText: '',
     views: Number(stats.viewCount) || 0,

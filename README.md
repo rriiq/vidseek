@@ -59,7 +59,7 @@ PORT=8080 SITE_PASSWORD=你的密码 node server.js
 | YouTube 搜索 | 服务端代理官方 `YouTube Data API v3`（`search.list` + `videos.list`），Key 由前端请求头 `x-yt-key` 传入或环境变量提供（在后台「YouTube 设置」中填写，仅存浏览器 localStorage） |
 | B站扫码登录 | 管理员后台展示二维码（`passport-login/web/qrcode/generate`），每 2 秒轮询确认状态；成功后提取 `SESSDATA` 等 Cookie，AES-256-GCM 加密落盘到 `data/bili.enc` |
 | B站站内高清播放 | `x/web-interface/view` + `x/player/playurl`（DASH/fMP4）→ 服务端生成单 Representation 的 MPD（`SegmentBase` + `sidx` 解析）→ 前端 dash.js 播放，音视频流经同源代理转发且支持 Range 拖动；可在播放器下方切换清晰度 |
-| YouTube 播放 | `youtube.com/embed` 官方嵌入，使用浏览器中已登录的 YouTube 账号权限 |
+| YouTube 播放 | `youtube-nocookie.com/embed`（附 `origin` 参数）官方隐私嵌入播放器，使用浏览器中已登录的 Google/YouTube 账号权限；API Key 仅用于搜索，不能解除 YouTube 登录验证 |
 | 分页 | 「加载更多」：B站按页翻页，YouTube 按 `nextPageToken` 翻页 |
 
 ### 画质说明
@@ -67,7 +67,7 @@ PORT=8080 SITE_PASSWORD=你的密码 node server.js
 - B站扫码登录后通常可选 **1080P 高清**；1080P+ / 1080P60 / 4K / HDR 等属于大会员权益，以 B站账号实际返回为准。
 - 清晰度按钮由 B站接口返回的可用画质列表动态生成；优先选择兼容性最好的 AVC 编码，必要时回退 HEVC / AV1。
 - 若某视频为充电专属、付费、地区限制或禁止播放，站内播放会提示原因并自动回退到官方嵌入播放器。
-- 弹幕目前不走站内 DASH 播放器；需要弹幕时可在播放器下方点「在原站打开」。
+- 弹幕目前不走站内 DASH 播放器（播放器不提供「在原站打开」和「复制链接」入口）。
 
 ## 配置 YouTube API Key
 
@@ -75,9 +75,9 @@ YouTube 搜索必须使用官方 Data API v3（没有免 Key 的合规搜索方�
 
 1. 打开 <https://console.cloud.google.com/apis/library/youtube.googleapis.com>，点击「启用」。
 2. 打开 <https://console.cloud.google.com/apis/credentials> →「创建凭据」→「API 密钥」，复制 Key。
-3. 打开本站 → 右上角「设置」→ 粘贴 Key → 保存 / 测试连接。
+3. 推荐在部署平台把 Key 设为服务器环境变量 `YOUTUBE_API_KEY`：密钥只留在服务器，浏览器无需保存；或在「管理员后台 → YouTube 设置」中临时覆盖（仅存浏览器 `localStorage`）。
 
-Key 仅保存在浏览器 `localStorage`，每次搜索随请求头发送给本站后端再转发给 Google，服务器不落盘、不记录。
+**限制方式**：服务器向 Google 发请求时不带浏览器 Referer，因此密钥应限制为「仅 YouTube Data API v3」+「IP 地址 = 本站服务器出口 IP」，不要用「网站来源（HTTP referrer）」限制，否则 Google 会返回 `ipRefererBlocked`。
 
 ## 部署到 DeployVera
 
@@ -96,4 +96,5 @@ DeployVera 通过 Git 仓库部署（免费套餐：1 个应用 / 0.5 vCPU / 512
 - 视频内容、版权归 Bilibili / YouTube 及创作者所有，本站仅供个人合法观看，不下载、不转码、不缓存视频内容（流代理仅实时转发）。
 - B站登录凭据仅加密保存在服务器本地，不上传第三方；请勿在公共设备上使用。使用完毕可在管理员后台点「退出 B站登录」。
 - YouTube 嵌入播放器只认浏览器中的 Google 登录态，无法通过服务器后台 OAuth 注入；因此 YouTube 高清播放仍需浏览器中保持 Google 登录，但不会跳转离开本站。YouTube 官方不提供 OAuth 令牌传给嵌入播放器的接口。
+- 若 YouTube 播放器提示「登录」或「确认你不是机器人」，这是 YouTube 基于 IP/无登录态的风控，与 API Key 无关；在浏览器登录自己的 Google 账号（或换一个干净网络）后即可恢复，点击播放器内登录按钮会跳转到 youtube.com 属 YouTube 官方嵌入行为。
 - Bilibili 搜索、扫码登录和播放走的是其网页端公开接口，请勿高频请求或用于自动化抓取。

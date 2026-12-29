@@ -240,9 +240,9 @@
 
         <!-- YouTube 设置 -->
         <section class="admin-section" data-panel="youtube" hidden>
-          <p class="settings-lead">YouTube 搜索使用官方 <strong>YouTube Data API v3</strong>。你只需要一个自己的免费 API Key，它只保存在本浏览器的 localStorage 中，并随搜索请求转发给 Google，本站服务器不会存储。</p>
+          <p class="settings-lead">YouTube 搜索使用官方 <strong>YouTube Data API v3</strong>。服务器已通过环境变量 <code>YOUTUBE_API_KEY</code> 配置密钥时，搜索直接可用，无需在此填写；下方输入框仅用于临时覆盖（保存在本浏览器 localStorage，并随请求转发给服务器）。</p>
 
-          <label class="field-label" for="yt-key-input">YouTube API Key</label>
+          <label class="field-label" for="yt-key-input">YouTube API Key（可选覆盖）</label>
           <div class="key-row">
             <input id="yt-key-input" type="password" placeholder="AIza…" autocomplete="off" spellcheck="false" />
             <button type="button" class="icon-btn" id="yt-key-toggle" title="显示 / 隐藏" aria-label="显示或隐藏 Key">
@@ -257,13 +257,13 @@
           </div>
 
           <div class="steps">
-            <h4>三步获取免费 Key（约 2 分钟）</h4>
+            <h4>关于 YouTube 播放与登录</h4>
             <ol>
-              <li>打开 <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">Google Cloud 控制台 → YouTube Data API v3</a>，点击「启用」。</li>
-              <li>打开 <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">凭据页面</a> →「创建凭据」→「API 密钥」，复制生成的 Key。</li>
-              <li>把 Key 粘贴到上面的输入框并保存。如果给 Key 设置了「网站来源限制」，请把本站域名加入允许列表。</li>
+              <li><strong>API Key 只用于搜索视频</strong>，不包含播放授权，也无法解除 YouTube 的登录或「确认你不是机器人」验证。</li>
+              <li>YouTube 官方嵌入播放器不接受服务器注入账号登录态；若播放器提示登录，请先在浏览器登录自己的 Google 账号（<a href="https://accounts.google.com/" target="_blank" rel="noopener">打开 Google 登录</a>），再回到本站刷新播放，即可在站内选 1080P / 4K，无需离开本站看视频。Google 账号凭据不会经过本站服务器。</li>
+              <li>若不想登录 Google，B站视频可在「账号与安全」扫码登录一次，直接站内 DASH 高清播放，全程不跳转。</li>
             </ol>
-            <p class="steps-note">免费配额为每天 10,000 单位：一次搜索约消耗 101 单位，约可搜索 99 次/天，个人使用完全足够。YouTube 播放使用官方嵌入播放器，高清画质由浏览器中的 Google 登录态决定。</p>
+            <p class="steps-note">服务器密钥建议设置「IP 地址」限制为本站点服务器出口 IP 并仅启用 YouTube Data API v3；若使用「网站来源（HTTP referrer）」限制，Google 会拦截不带 Referer 的服务器请求。</p>
           </div>
         </section>
 
@@ -280,6 +280,6 @@
 
   <script src="vendor/dash.all.min.js" defer></script>
   <script src="vendor/qrcode.js" defer></script>
-  <script src="app.js?v=4" defer></script>
+  <script src="app.js?v=5" defer></script>
 </body>
 </html>
