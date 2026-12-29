@@ -1528,7 +1528,7 @@ async function searchYoutube(q, pageToken, key) {
 /* --------------------- YouTube 站内播放（Innertube） --------------------- */
 
 const YT_INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
-const YT_EMBED_ORIGIN = 'https://vidseek-448e65.apps.deployvera.com/';
+const YT_EMBED_ORIGIN = 'https://www.youtube.com/';
 const YT_PLAYER_CLIENTS = [
   {
     name: 'ANDROID_VR',
@@ -1544,15 +1544,15 @@ const YT_PLAYER_CLIENTS = [
     clientVersion: '19.45.4',
     clientId: 5,
     ua: 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)',
-    extra: { deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '17.5.1.21F90' },
+    extra: { deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.1.0.22B83' },
   },
   {
     name: 'ANDROID',
     clientName: 'ANDROID',
     clientVersion: '19.44.38',
     clientId: 3,
-    ua: 'com.google.android.youtube/19.44.38 (Linux; U; Android 13) gzip',
-    extra: { androidSdkVersion: 33, osName: 'Android', osVersion: '13', deviceModel: 'Pixel 7' },
+    ua: 'com.google.android.youtube/19.44.38 (Linux; U; Android 11) gzip',
+    extra: { androidSdkVersion: 30, osName: 'Android', osVersion: '11' },
   },
   {
     name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
@@ -1728,7 +1728,7 @@ async function ytRequestPlayer(id, c) {
     'Accept-Language': 'en-US,en;q=0.9',
     ...(visitor ? { 'X-Goog-Visitor-Id': visitor } : {}),
   };
-  if (c.thirdParty || c.needsPlayback) {
+  if (c.clientName === 'WEB_EMBEDDED_PLAYER' || c.clientName === 'MWEB') {
     headers.Origin = 'https://www.youtube.com';
     headers.Referer = 'https://www.youtube.com/';
   }
@@ -1742,7 +1742,15 @@ async function ytRequestPlayer(id, c) {
     },
     10000
   );
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+  if (!res.ok) {
+    let snippet = '';
+    try {
+      snippet = (await res.text()).replace(/\s+/g, ' ').slice(0, 100);
+    } catch (_) {
+      /* ignore */
+    }
+    throw new Error('HTTP ' + res.status + (snippet ? ':' + snippet : ''));
+  }
   return res.json();
 }
 
@@ -1861,7 +1869,7 @@ async function ytPlay(id) {
       }
       diagnostics.push(c.name + '=' + st + (rs ? ':' + rs.slice(0, 50) : '') + (nfmt ? ' formats=' + nfmt : ''));
     } catch (e) {
-      diagnostics.push(c.name + '=ERR:' + String((e && e.message) || 'ERR').slice(0, 40));
+      diagnostics.push(c.name + '=ERR:' + String((e && e.message) || 'ERR').slice(0, 140));
     }
   }
   const reason = loginRequired
