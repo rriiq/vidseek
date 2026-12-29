@@ -224,7 +224,10 @@
   // B站登录态与站内播放器状态
   var biliState = { loggedIn: false, user: null };
   var qr = { key: '', timer: null, seq: 0 };
-  var player = { dash: null, token: '', seq: 0, quality: '', videoList: [], item: null, mode: 'embed' };
+  var player = {
+    dash: null, token: '', seq: 0, quality: '', videoList: [],
+    item: null, mode: 'embed', source: '', mpdBase: '/api/bili/mpd/'
+  };
 
   function isBusy() { return state.bili.loading || state.yt.loading; }
 
@@ -979,6 +982,8 @@
     player.quality = '';
     player.videoList = [];
     player.mode = 'embed';
+    player.source = '';
+    player.mpdBase = '/api/bili/mpd/';
   }
 
   function showEmbed(item, hintHtml) {
@@ -1000,7 +1005,11 @@
     var msg = esc((err && err.message) || '播放失败');
     teardownPlayer();
     if (!item) return;
-    showEmbed(item, '<strong>站内播放失败：</strong>' + msg + '，已切换为官方嵌入播放器。如需站内 1080P，请 ' + biliLoginButtonHtml() + ' 后重试。');
+    if (item.source === 'youtube') {
+      showEmbed(item, '<strong>YouTube 站内播放失败：</strong>' + msg + '，已切换为官方嵌入播放器。');
+    } else {
+      showEmbed(item, '<strong>站内播放失败：</strong>' + msg + '，已切换为官方嵌入播放器。如需站内 1080P，请 ' + biliLoginButtonHtml() + ' 后重试。');
+    }
   }
 
   function renderQualityOptions() {
@@ -1028,7 +1037,9 @@
         qualityOptions.appendChild(b);
       });
     }
-    qualityTip.textContent = '清晰度由 B站账号权限决定';
+    qualityTip.textContent = player.source === 'youtube'
+      ? '清晰度由 YouTube 公开视频流决定，无需登录'
+      : '清晰度由 B站账号权限决定';
   }
 
   function initDash(seq, qKey, startTime, stayPaused) {
@@ -1040,7 +1051,7 @@
     destroyDash();
     player.quality = qKey;
     showPlayerStatus('正在缓冲视频…', true);
-    var url = '/api/bili/mpd/' + encodeURIComponent(player.token) + '.mpd?q=' + encodeURIComponent(qKey);
+    var url = player.mpdBase + encodeURIComponent(player.token) + '.mpd?q=' + encodeURIComponent(qKey);
     var p = null;
     try {
       p = dashjs.MediaPlayer().create();
@@ -1104,9 +1115,60 @@
     toast('已切换至 ' + (desc || key));
   }
 
-  function startNativePlay(item) {
+  function startYoutubePlay(item) {
     var seq = ++player.seq;
     player.mode = 'native';
+    player.source = 'youtube';
+    player.item = item;
+    theaterFrame.hidden = true;
+    theaterFrame.src = 'about:blank';
+    playerNative.hidden = false;
+    qualityBar.hidden = true;
+    qualityOptions.replaceChildren();
+    showPlayerStatus('正在获取 YouTube 播放流…', true);
+    setQualityHint('<strong>站内直接播放：</strong>正在通过 VidSeek 服务器获取 YouTube 视频流，无需登录或跳转。');
+
+    apiJson('/api/yt/play?id=' + encodeURIComponent(item.id)).then(function (r) {
+      if (seq !== player.seq) return;
+      if (!r.res.ok || !r.data || r.data.error) {
+        throw new Error((r.data && r.data.error && r.data.error.message) || '获取 YouTube 播放流失败');
+      }
+      player.token = r.data.token;
+      player.mpdBase = '/api/yt/mpd/';
+      player.videoList = r.data.video || [];
+      if (r.data.mode === 'progressive') {
+        qualityBar.hidden = true;
+        theaterVideo.onerror = function () {
+          if (player.seq !== seq) return;
+          teardownPlayer();
+          showEmbed(item, '<strong>YouTube 流加载失败：</strong>已切换为官方嵌入播放器。');
+        };
+        playerNative.src = '/api/yt/stream/' + encodeURIComponent(player.token) + '/p0';
+        setQualityHint('<strong>站内直接播放：</strong>已通过服务器代理加载 YouTube 视频流，无需登录或跳转。');
+        hidePlayerStatus();
+        try {
+          var pr = theaterVideo.play();
+          if (pr && typeof pr.catch === 'function') pr.catch(function () { hidePlayerStatus(); });
+        } catch (e) { hidePlayerStatus(); }
+        return;
+      }
+      var qKey = r.data.defaultQuality || (player.videoList[0] && player.videoList[0].key);
+      if (!qKey) throw new Error('没有可用的清晰度');
+      renderQualityOptions();
+      setQualityHint('<strong>站内直接播放：</strong>正在加载 YouTube 视频，可在上方切换清晰度，无需登录或跳转。');
+      initDash(seq, qKey, 0, false);
+    }).catch(function (err) {
+      if (seq !== player.seq) return;
+      teardownPlayer();
+      showEmbed(item, '<strong>YouTube 站内直连暂不可用：</strong>' + esc((err && err.message) || '播放失败') + '，已切换为官方嵌入播放器。');
+    });
+  }
+
+  function startNativePlay(item) {
+    if (item && item.source === 'youtube') return startYoutubePlay(item);
+    var seq = ++player.seq;
+    player.mode = 'native';
+    player.source = 'bilibili';
     player.item = item;
     theaterFrame.hidden = true;
     theaterFrame.src = 'about:blank';
@@ -1212,7 +1274,7 @@
         showEmbed(item, '<strong>站内 1080P 高清：</strong>请 ' + biliLoginButtonHtml() + '（扫码确认），无需跳转 B站即可在站内播放高清画质。未登录时使用官方嵌入播放器。');
       }
     } else {
-      showEmbed(item, '<strong>YouTube 播放：</strong>使用官方隐私嵌入播放器。若播放器提示登录，请先在浏览器登录 Google 账号（账号凭据不经过本站），刷新后再播放即可选 1080P / 4K；API Key 仅用于搜索，无法解除 YouTube 的登录验证。');
+      startNativePlay(item);
     }
 
     var multi = theater.list.length > 1;

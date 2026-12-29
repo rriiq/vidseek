@@ -50,6 +50,14 @@ const BILI_CDN_HEADERS = {
   'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
 };
 
+const YT_CDN_HEADERS = {
+  'User-Agent': UA,
+  Referer: 'https://www.youtube.com/',
+  Origin: 'https://www.youtube.com',
+  Accept: '*/*',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
 const CSP =
   "default-src 'self'; " +
   "script-src 'self'; " +
@@ -1233,9 +1241,9 @@ function xmlEsc(s) {
     .replace(/'/g, '&apos;');
 }
 
-function buildMpd(token, sess, v, a, segV, segA) {
+function buildMpd(token, sess, v, a, segV, segA, baseOverride) {
   const dur = Math.max(1, Math.ceil(Number(sess.duration) || 1));
-  const base = `/api/bili/stream/${token}/`;
+  const base = baseOverride || `/api/bili/stream/${token}/`;
   const w = v.width || 1920;
   const h = v.height || 1080;
   return (
@@ -1295,13 +1303,15 @@ async function proxyBiliStream(req, res, token, key) {
     if (sess) playSessions.delete(token);
     throw new HttpError(404, 'SESSION_EXPIRED', '播放会话已过期，请重新打开视频');
   }
-  const stream = sess.video[key] || (sess.audio && sess.audio.key === key ? sess.audio : null);
+  const stream = sess.video[key]
+    || (sess.audio && sess.audio.key === key ? sess.audio : null)
+    || (sess.progressive && sess.progressive.key === key ? sess.progressive : null);
   if (!stream) throw new HttpError(404, 'NO_STREAM', '所选清晰度不存在');
   sess.lastAccess = Date.now();
 
   const range = String(req.headers.range || '').trim();
   const safeRange = /^bytes=\d*-\d*$/.test(range) ? range : '';
-  const headers = { ...BILI_CDN_HEADERS };
+  const headers = { ...(sess.source === 'youtube' ? YT_CDN_HEADERS : BILI_CDN_HEADERS) };
   if (safeRange) headers.Range = safeRange;
 
   const urls = [stream.baseUrl, ...(stream.backupUrl || [])];
@@ -1515,6 +1525,293 @@ async function searchYoutube(q, pageToken, key) {
   };
 }
 
+/* --------------------- YouTube 站内播放（Innertube） --------------------- */
+
+const YT_INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+const YT_PLAYER_CLIENTS = [
+  {
+    name: 'ANDROID_VR',
+    clientName: 'ANDROID_VR',
+    clientVersion: '1.60.19',
+    clientId: 28,
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    extra: { androidSdkVersion: 30, osName: 'Android', osVersion: '12L', deviceModel: 'eureka-user' },
+  },
+  {
+    name: 'VISIONOS',
+    clientName: 'VISIONOS',
+    clientVersion: '1.0.1',
+    clientId: 101,
+    ua: 'com.google.ios.youtube/1.0.1 (Apple Vision Pro; U; CPU OS 17_0 like Mac OS X)',
+  },
+  {
+    name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    clientVersion: '2.0',
+    clientId: 85,
+    ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    thirdParty: true,
+  },
+  {
+    name: 'WEB_EMBEDDED_PLAYER',
+    clientName: 'WEB_EMBEDDED_PLAYER',
+    clientVersion: '1.20241010.01.00',
+    clientId: 56,
+    ua: UA,
+    thirdParty: true,
+    needsPlayback: true,
+  },
+  {
+    name: 'IOS',
+    clientName: 'IOS',
+    clientVersion: '19.09.3',
+    clientId: 5,
+    ua: 'com.google.ios.youtube/19.09.3 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)',
+    extra: { deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '17.5.1.21F90' },
+  },
+  {
+    name: 'ANDROID',
+    clientName: 'ANDROID',
+    clientVersion: '19.09.37',
+    clientId: 3,
+    ua: 'com.google.android.youtube/19.09.37 (Linux; U; Android 13) gzip',
+    extra: { androidSdkVersion: 33, osName: 'Android', osVersion: '13', deviceModel: 'Pixel 7' },
+  },
+];
+
+const ytPlayFailCache = new Map(); // videoId -> { at, reason }
+
+function ytFormatUrl(f) {
+  if (f && typeof f.url === 'string' && /^https:\/\//.test(f.url)) return f.url;
+  if (f && typeof f.signatureCipher === 'string') {
+    try {
+      const q = new URLSearchParams(f.signatureCipher);
+      const u = q.get('url') || '';
+      // 带 s 签名的流需要 player JS 解混淆，此处仅接受无签名混淆的地址
+      if (!q.get('s') && /^https:\/\//.test(u)) return u;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return '';
+}
+
+function ytParseFormat(f, keyPrefix) {
+  const url = ytFormatUrl(f);
+  if (!url) return null;
+  const mimeFull = String(f.mimeType || f.type || '');
+  const mime = mimeFull.split(';')[0].trim();
+  const cm = /codecs="([^"]+)"/.exec(mimeFull);
+  const codecs = cm ? cm[1] : '';
+  const bitrate = Number(f.bitrate) || 0;
+  const height = Number(f.height) || 0;
+  const width = Number(f.width) || 0;
+  const itag = Number(f.itag) || 0;
+  return {
+    key: keyPrefix + itag + '_' + bitrate,
+    baseUrl: url,
+    mime,
+    codecs,
+    bitrate,
+    bandwidth: bitrate,
+    width,
+    height,
+    qualityLabel: String(f.qualityLabel || ''),
+    initRange: f.initRange || '',
+    indexRange: f.indexRange || '',
+    contentLength: Number(f.contentLength) || 0,
+    isProgressive: /^video\//.test(mime) && (Boolean(f.audioChannels) || /mp4a|opus|vorbis/i.test(codecs) || itag === 18),
+    isVideo: /^video\//.test(mime),
+    isAudio: /^audio\//.test(mime),
+  };
+}
+
+async function ytRequestPlayer(id, c) {
+  const client = {
+    clientName: c.clientName,
+    clientVersion: c.clientVersion,
+    hl: 'en',
+    gl: 'US',
+    ...(c.extra || {}),
+  };
+  const body = {
+    videoId: id,
+    context: { client },
+    contentCheckOk: true,
+    racyCheckOk: true,
+  };
+  if (c.thirdParty) body.context.thirdParty = { embedUrl: 'https://www.youtube.com/' };
+  if (c.needsPlayback) body.playbackContext = { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } };
+
+  const res = await fetchWithTimeout(
+    'https://www.youtube.com/youtubei/v1/player?key=' + YT_INNERTUBE_KEY + '&prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': c.ua,
+        'X-YouTube-Client-Name': String(c.clientId),
+        'X-YouTube-Client-Version': c.clientVersion,
+        'X-Goog-Api-Format-Version': '1',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      body: JSON.stringify(body),
+    },
+    10000
+  );
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+function ytBuildSession(id, j, clientName) {
+  const sd = j && j.streamingData;
+  if (!sd) return null;
+  const raw = [...(sd.formats || []), ...(sd.adaptiveFormats || [])];
+  const parsed = raw.map((f) => ytParseFormat(f, 'yt')).filter(Boolean);
+  if (!parsed.length) return null;
+
+  const progressive = parsed.find((f) => f.isProgressive && f.mime === 'video/mp4')
+    || parsed.find((f) => f.isProgressive);
+
+  const videoMap = new Map();
+  for (const f of parsed) {
+    if (!f.isVideo || f.isProgressive || !f.initRange || !f.indexRange) continue;
+    const q = f.height || (f.qualityLabel ? parseInt(f.qualityLabel, 10) || 0 : 0);
+    const prev = videoMap.get(q);
+    if (!prev || f.bitrate > prev.bitrate) videoMap.set(q, { ...f, key: 'v' + q });
+  }
+  const videos = [...videoMap.values()].sort((a, b) => a.height - b.height);
+  const audios = parsed
+    .filter((f) => f.isAudio && f.initRange && f.indexRange)
+    .sort((a, b) => b.bitrate - a.bitrate);
+  const audio = audios[0] || null;
+  if (videos.length && audio) {
+    const token = crypto.randomBytes(16).toString('hex');
+    const sess = {
+      source: 'youtube',
+      token,
+      mode: 'dash',
+      duration: Number(j.videoDetails && j.videoDetails.lengthSeconds) || 0,
+      title: String((j.videoDetails && j.videoDetails.title) || '').slice(0, 200),
+      client: clientName,
+      video: {},
+      audio: { ...audio, key: 'a0' },
+      defaultQuality: '',
+      lastAccess: Date.now(),
+    };
+    for (const v of videos) sess.video[v.key] = v;
+    sess.defaultQuality = (sess.video.v1080 && 'v1080') || (sess.video.v720 && 'v720')
+      || videos[videos.length - 1].key;
+    return {
+      token,
+      mode: 'dash',
+      title: sess.title,
+      client: clientName,
+      defaultQuality: sess.defaultQuality,
+      video: videos.map((v) => ({ key: v.key, id: v.height, desc: (v.qualityLabel || (v.height + 'P')) })),
+      sess,
+    };
+  }
+  if (progressive) {
+    const token = crypto.randomBytes(16).toString('hex');
+    const sess = {
+      source: 'youtube',
+      token,
+      mode: 'progressive',
+      duration: Number(j.videoDetails && j.videoDetails.lengthSeconds) || 0,
+      title: String((j.videoDetails && j.videoDetails.title) || '').slice(0, 200),
+      client: clientName,
+      progressive: { ...progressive, key: 'p0' },
+      video: {},
+      audio: null,
+      defaultQuality: 'p0',
+      lastAccess: Date.now(),
+    };
+    return {
+      token,
+      mode: 'progressive',
+      title: sess.title,
+      client: clientName,
+      defaultQuality: 'p0',
+      video: [{ key: 'p0', id: 360, desc: progressive.qualityLabel || '360P' }],
+      sess,
+    };
+  }
+  return null;
+}
+
+async function ytPlay(id) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(id || ''))) {
+    throw new HttpError(400, 'BAD_VIDEO_ID', '无效的视频 ID');
+  }
+  const fail = ytPlayFailCache.get(id);
+  if (fail && Date.now() - fail.at < 3 * 60 * 1000) {
+    throw new HttpError(502, 'YT_PLAY_BLOCKED', fail.reason || 'YouTube 暂时拒绝提供播放流，请稍后重试');
+  }
+
+  const diagnostics = [];
+  let lastReason = 'YouTube 未返回可用播放流';
+  for (const c of YT_PLAYER_CLIENTS) {
+    try {
+      const j = await ytRequestPlayer(id, c);
+      const ps = j && j.playabilityStatus || {};
+      const built = ps.status === 'OK' ? ytBuildSession(id, j, c.name) : null;
+      if (built) {
+        playSessions.set(built.token, built.sess);
+        prunePlaySessions();
+        const out = { ...built };
+        delete out.sess;
+        return out;
+      }
+      lastReason = String(ps.reason || ps.status || '不可播放');
+      diagnostics.push(c.name + ':' + lastReason.slice(0, 60));
+    } catch (e) {
+      diagnostics.push(c.name + ':' + String(e.message || 'ERR').slice(0, 40));
+    }
+  }
+  const reason = /LOGIN_REQUIRED|not a bot|登录/i.test(lastReason)
+    ? 'YouTube 当前网络要求登录验证，暂无法获取免登录播放流'
+    : 'YouTube 暂未提供可播放的视频流（' + lastReason.slice(0, 80) + '）';
+  ytPlayFailCache.set(id, { at: Date.now(), reason });
+  if (ytPlayFailCache.size > 200) {
+    const now = Date.now();
+    for (const [k, v] of ytPlayFailCache) if (now - v.at > 5 * 60 * 1000) ytPlayFailCache.delete(k);
+  }
+  console.log('[yt-play] ' + id + ' 失败：' + diagnostics.join(' | '));
+  throw new HttpError(502, 'YT_PLAY_BLOCKED', reason);
+}
+
+function serveYtMpd(req, res, url, token) {
+  const sess = playSessions.get(token);
+  if (!sess || sess.source !== 'youtube' || Date.now() - sess.lastAccess > PLAY_TTL) {
+    if (sess) playSessions.delete(token);
+    throw new HttpError(404, 'SESSION_EXPIRED', '播放会话已过期，请重新打开视频');
+  }
+  let q = String(url.searchParams.get('q') || '').trim();
+  if (!sess.video[q]) q = sess.defaultQuality;
+  const v = sess.video[q];
+  const a = sess.audio;
+  if (!v || !a) throw new HttpError(404, 'NO_QUALITY', '所选清晰度不可用');
+  sess.lastAccess = Date.now();
+
+  const xml = buildMpd(
+    token,
+    sess,
+    v,
+    a,
+    { indexRange: v.indexRange, initRange: v.initRange },
+    { indexRange: a.indexRange, initRange: a.initRange },
+    `/api/yt/stream/${token}/`
+  );
+  res.writeHead(200, {
+    ...securityHeaders(req),
+    'Content-Type': 'application/dash+xml; charset=utf-8',
+    'Content-Length': Buffer.byteLength(xml),
+    'Cache-Control': 'no-store',
+  });
+  res.end(req.method === 'HEAD' ? undefined : xml);
+}
+
 /* ------------------------------- API 路由 ------------------------------- */
 
 async function handleApi(req, res, url, ip) {
@@ -1580,16 +1877,22 @@ async function handleApi(req, res, url, ip) {
 
   // 播放流代理（dash.js 会发出较多 Range 请求，单独限速）
   let m;
-  if ((m = /^\/api\/bili\/stream\/([a-f0-9]{32})\/(v\d{2,3}|a\d{3,6})$/.exec(pathname))) {
+  if ((m = /^\/api\/(bili|yt)\/stream\/([a-f0-9]{32})\/(v\d{2,3}|a\d{3,6}|yt\d+_\d+|a0|p0)$/.exec(pathname))) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
     rateLimit('stream', ip, 1200, 60 * 1000);
-    return proxyBiliStream(req, res, m[1], m[2]);
+    return proxyBiliStream(req, res, m[2], m[3]);
   }
 
   if ((m = /^\/api\/bili\/mpd\/([a-f0-9]{32})\.mpd$/.exec(pathname))) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
     rateLimit('mpd', ip, 120, 60 * 1000);
     return serveMpd(req, res, url, m[1]);
+  }
+
+  if ((m = /^\/api\/yt\/mpd\/([a-f0-9]{32})\.mpd$/.exec(pathname))) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    rateLimit('mpd', ip, 120, 60 * 1000);
+    return serveYtMpd(req, res, url, m[1]);
   }
 
   rateLimit('api', ip, 600, 60 * 1000);
@@ -1706,6 +2009,13 @@ async function handleApi(req, res, url, ip) {
     rateLimit('bili-play', ip, 60, 60 * 1000);
     const body = await readJson(req, 4096);
     const data = await biliPlay(body.bvid, body.p);
+    return sendJson(req, res, 200, data);
+  }
+
+  if (pathname === '/api/yt/play') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    rateLimit('yt-play', ip, 30, 60 * 1000);
+    const data = await ytPlay(url.searchParams.get('id'));
     return sendJson(req, res, 200, data);
   }
 
