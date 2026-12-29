@@ -1528,6 +1528,7 @@ async function searchYoutube(q, pageToken, key) {
 /* --------------------- YouTube 站内播放（Innertube） --------------------- */
 
 const YT_INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+const YT_EMBED_ORIGIN = 'https://vidseek-448e65.apps.deployvera.com/';
 const YT_PLAYER_CLIENTS = [
   {
     name: 'ANDROID_VR',
@@ -1538,11 +1539,20 @@ const YT_PLAYER_CLIENTS = [
     extra: { androidSdkVersion: 30, osName: 'Android', osVersion: '12L', deviceModel: 'eureka-user' },
   },
   {
-    name: 'VISIONOS',
-    clientName: 'VISIONOS',
-    clientVersion: '1.0.1',
-    clientId: 101,
-    ua: 'com.google.ios.youtube/1.0.1 (Apple Vision Pro; U; CPU OS 17_0 like Mac OS X)',
+    name: 'IOS',
+    clientName: 'IOS',
+    clientVersion: '19.45.4',
+    clientId: 5,
+    ua: 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)',
+    extra: { deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '17.5.1.21F90' },
+  },
+  {
+    name: 'ANDROID',
+    clientName: 'ANDROID',
+    clientVersion: '19.44.38',
+    clientId: 3,
+    ua: 'com.google.android.youtube/19.44.38 (Linux; U; Android 13) gzip',
+    extra: { androidSdkVersion: 33, osName: 'Android', osVersion: '13', deviceModel: 'Pixel 7' },
   },
   {
     name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
@@ -1551,35 +1561,82 @@ const YT_PLAYER_CLIENTS = [
     clientId: 85,
     ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
     thirdParty: true,
+    needsPlayback: true,
   },
   {
     name: 'WEB_EMBEDDED_PLAYER',
     clientName: 'WEB_EMBEDDED_PLAYER',
-    clientVersion: '1.20241010.01.00',
+    clientVersion: '1.20241202.07.00',
     clientId: 56,
     ua: UA,
     thirdParty: true,
     needsPlayback: true,
   },
   {
-    name: 'IOS',
-    clientName: 'IOS',
-    clientVersion: '19.09.3',
-    clientId: 5,
-    ua: 'com.google.ios.youtube/19.09.3 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)',
-    extra: { deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '17.5.1.21F90' },
+    name: 'VISIONOS',
+    clientName: 'VISIONOS',
+    clientVersion: '1.0.1',
+    clientId: 101,
+    ua: 'com.google.ios.youtube/1.0.1 (Apple Vision Pro; U; CPU OS 17_0 like Mac OS X)',
   },
   {
-    name: 'ANDROID',
-    clientName: 'ANDROID',
-    clientVersion: '19.09.37',
-    clientId: 3,
-    ua: 'com.google.android.youtube/19.09.37 (Linux; U; Android 13) gzip',
-    extra: { androidSdkVersion: 33, osName: 'Android', osVersion: '13', deviceModel: 'Pixel 7' },
+    name: 'TVHTML5',
+    clientName: 'TVHTML5',
+    clientVersion: '7.20241201.18.00',
+    clientId: 7,
+    ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    needsPlayback: true,
+  },
+  {
+    name: 'MWEB',
+    clientName: 'MWEB',
+    clientVersion: '2.20241202.07.00',
+    clientId: 2,
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+    needsPlayback: true,
   },
 ];
 
 const ytPlayFailCache = new Map(); // videoId -> { at, reason }
+const ytMetaCache = { visitorData: '', visitorAt: 0, sts: 0, stsAt: 0 };
+
+async function ytGetVisitorData() {
+  if (ytMetaCache.visitorData && Date.now() - ytMetaCache.visitorAt < 30 * 60 * 1000) return ytMetaCache.visitorData;
+  try {
+    const r = await fetchWithTimeout('https://www.youtube.com/', {
+      headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' },
+    }, 10000);
+    const html = await r.text();
+    const m = /"VISITOR_DATA":"([^"]+)"/.exec(html);
+    if (m && m[1]) {
+      ytMetaCache.visitorData = m[1];
+      ytMetaCache.visitorAt = Date.now();
+      return m[1];
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return '';
+}
+
+async function ytGetSignatureTimestamp(id) {
+  if (ytMetaCache.sts && Date.now() - ytMetaCache.stsAt < 30 * 60 * 1000) return ytMetaCache.sts;
+  try {
+    const r = await fetchWithTimeout('https://www.youtube.com/embed/' + encodeURIComponent(id), {
+      headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' },
+    }, 10000);
+    const html = await r.text();
+    const m = /"signatureTimestamp":(\d+)/.exec(html);
+    if (m && m[1]) {
+      ytMetaCache.sts = Number(m[1]);
+      ytMetaCache.stsAt = Date.now();
+      return ytMetaCache.sts;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return 0;
+}
 
 function ytFormatUrl(f) {
   if (f && typeof f.url === 'string' && /^https:\/\//.test(f.url)) return f.url;
@@ -1643,27 +1700,44 @@ async function ytRequestPlayer(id, c) {
     gl: 'US',
     ...(c.extra || {}),
   };
+  const visitor = await ytGetVisitorData();
+  if (visitor) client.visitorData = visitor;
   const body = {
     videoId: id,
     context: { client },
     contentCheckOk: true,
     racyCheckOk: true,
   };
-  if (c.thirdParty) body.context.thirdParty = { embedUrl: 'https://www.youtube.com/' };
-  if (c.needsPlayback) body.playbackContext = { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } };
+  if (c.thirdParty) body.context.thirdParty = { embedUrl: YT_EMBED_ORIGIN };
+  if (c.needsPlayback) {
+    const sts = await ytGetSignatureTimestamp(id);
+    body.playbackContext = {
+      contentPlaybackContext: {
+        html5Preference: 'HTML5_PREF_WANTS',
+        ...(sts ? { signatureTimestamp: sts } : {}),
+      },
+    };
+  }
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'User-Agent': c.ua,
+    'X-YouTube-Client-Name': String(c.clientId),
+    'X-YouTube-Client-Version': c.clientVersion,
+    'X-Goog-Api-Format-Version': '1',
+    'Accept-Language': 'en-US,en;q=0.9',
+    ...(visitor ? { 'X-Goog-Visitor-Id': visitor } : {}),
+  };
+  if (c.thirdParty || c.needsPlayback) {
+    headers.Origin = 'https://www.youtube.com';
+    headers.Referer = 'https://www.youtube.com/';
+  }
 
   const res = await fetchWithTimeout(
     'https://www.youtube.com/youtubei/v1/player?key=' + YT_INNERTUBE_KEY + '&prettyPrint=false',
     {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': c.ua,
-        'X-YouTube-Client-Name': String(c.clientId),
-        'X-YouTube-Client-Version': c.clientVersion,
-        'X-Goog-Api-Format-Version': '1',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
+      headers,
       body: JSON.stringify(body),
     },
     10000
@@ -1755,15 +1829,18 @@ async function ytPlay(id) {
   }
   const fail = ytPlayFailCache.get(id);
   if (fail && Date.now() - fail.at < 3 * 60 * 1000) {
-    throw new HttpError(502, 'YT_PLAY_BLOCKED', fail.reason || 'YouTube 暂时拒绝提供播放流，请稍后重试');
+    const err = new HttpError(502, 'YT_PLAY_BLOCKED', fail.reason || 'YouTube 暂时拒绝提供播放流，请稍后重试');
+    err.detail = fail.detail || [];
+    throw err;
   }
 
   const diagnostics = [];
   let lastReason = 'YouTube 未返回可用播放流';
+  let loginRequired = false;
   for (const c of YT_PLAYER_CLIENTS) {
     try {
       const j = await ytRequestPlayer(id, c);
-      const ps = j && j.playabilityStatus || {};
+      const ps = (j && j.playabilityStatus) || {};
       const built = ps.status === 'OK' ? ytBuildSession(id, j, c.name) : null;
       if (built) {
         playSessions.set(built.token, built.sess);
@@ -1772,22 +1849,33 @@ async function ytPlay(id) {
         delete out.sess;
         return out;
       }
-      lastReason = String(ps.reason || ps.status || '不可播放');
-      diagnostics.push(c.name + ':' + lastReason.slice(0, 60));
+      const st = String(ps.status || 'NO_STATUS');
+      const rs = String(ps.reason || '');
+      const sd = (j && j.streamingData) || {};
+      const nfmt = (sd.formats || []).length + (sd.adaptiveFormats || []).length;
+      if (st === 'LOGIN_REQUIRED' || /not a bot|sign in/i.test(rs)) loginRequired = true;
+      if (st !== 'OK' || nfmt === 0) {
+        lastReason = rs || st || '不可播放';
+      } else if (!built) {
+        lastReason = '无可直连流（可能为 SABR-only 或需 PO Token）';
+      }
+      diagnostics.push(c.name + '=' + st + (rs ? ':' + rs.slice(0, 50) : '') + (nfmt ? ' formats=' + nfmt : ''));
     } catch (e) {
-      diagnostics.push(c.name + ':' + String(e.message || 'ERR').slice(0, 40));
+      diagnostics.push(c.name + '=ERR:' + String((e && e.message) || 'ERR').slice(0, 40));
     }
   }
-  const reason = /LOGIN_REQUIRED|not a bot|登录/i.test(lastReason)
+  const reason = loginRequired
     ? 'YouTube 当前网络要求登录验证，暂无法获取免登录播放流'
     : 'YouTube 暂未提供可播放的视频流（' + lastReason.slice(0, 80) + '）';
-  ytPlayFailCache.set(id, { at: Date.now(), reason });
+  ytPlayFailCache.set(id, { at: Date.now(), reason, detail: diagnostics });
   if (ytPlayFailCache.size > 200) {
     const now = Date.now();
     for (const [k, v] of ytPlayFailCache) if (now - v.at > 5 * 60 * 1000) ytPlayFailCache.delete(k);
   }
   console.log('[yt-play] ' + id + ' 失败：' + diagnostics.join(' | '));
-  throw new HttpError(502, 'YT_PLAY_BLOCKED', reason);
+  const err = new HttpError(502, 'YT_PLAY_BLOCKED', reason);
+  err.detail = diagnostics;
+  throw err;
 }
 
 function serveYtMpd(req, res, url, token) {
@@ -2182,6 +2270,7 @@ function start() {
           error: {
             code: isHttp ? err.code : 'INTERNAL',
             message: isHttp ? err.message : '服务器内部错误，请稍后重试',
+            ...(isHttp && err.detail ? { detail: err.detail } : {}),
           },
         },
         isHttp && err.headers ? err.headers : undefined
