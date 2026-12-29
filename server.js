@@ -1528,6 +1528,8 @@ async function searchYoutube(q, pageToken, key) {
 /* --------------------- YouTube 站内播放（Innertube） --------------------- */
 
 const YT_INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+const YT_KEY_ANDROID = 'AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w';
+const YT_KEY_IOS = 'AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc';
 const YT_EMBED_ORIGIN = 'https://www.youtube.com/';
 const YT_PLAYER_CLIENTS = [
   {
@@ -1543,7 +1545,17 @@ const YT_PLAYER_CLIENTS = [
     clientName: 'IOS',
     clientVersion: '19.45.4',
     clientId: 5,
+    apiKey: YT_KEY_IOS,
     ua: 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)',
+    extra: { deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.1.0.22B83' },
+  },
+  {
+    name: 'IOS_MUSIC',
+    clientName: 'IOS',
+    clientVersion: '7.27.52',
+    clientId: 26,
+    apiKey: YT_KEY_IOS,
+    ua: 'com.google.ios.youtube/7.27.52 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)',
     extra: { deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.1.0.22B83' },
   },
   {
@@ -1551,7 +1563,17 @@ const YT_PLAYER_CLIENTS = [
     clientName: 'ANDROID',
     clientVersion: '19.44.38',
     clientId: 3,
+    apiKey: YT_KEY_ANDROID,
     ua: 'com.google.android.youtube/19.44.38 (Linux; U; Android 11) gzip',
+    extra: { androidSdkVersion: 30, osName: 'Android', osVersion: '11' },
+  },
+  {
+    name: 'ANDROID_MUSIC',
+    clientName: 'ANDROID',
+    clientVersion: '7.27.52',
+    clientId: 21,
+    apiKey: YT_KEY_ANDROID,
+    ua: 'com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip',
     extra: { androidSdkVersion: 30, osName: 'Android', osVersion: '11' },
   },
   {
@@ -1577,6 +1599,7 @@ const YT_PLAYER_CLIENTS = [
     clientName: 'VISIONOS',
     clientVersion: '1.0.1',
     clientId: 101,
+    apiKey: YT_KEY_IOS,
     ua: 'com.google.ios.youtube/1.0.1 (Apple Vision Pro; U; CPU OS 17_0 like Mac OS X)',
   },
   {
@@ -1595,8 +1618,14 @@ const YT_PLAYER_CLIENTS = [
     ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
     needsPlayback: true,
   },
-];
-
+  {
+    name: 'WEB',
+    clientName: 'WEB',
+    clientVersion: '1.20241202.07.00',
+    clientId: 1,
+    ua: UA,
+  },
+]; 
 const ytPlayFailCache = new Map(); // videoId -> { at, reason }
 const ytMetaCache = { visitorData: '', visitorAt: 0, sts: 0, stsAt: 0 };
 
@@ -1697,7 +1726,6 @@ async function ytRequestPlayer(id, c) {
     clientName: c.clientName,
     clientVersion: c.clientVersion,
     hl: 'en',
-    gl: 'US',
     ...(c.extra || {}),
   };
   const visitor = await ytGetVisitorData();
@@ -1728,13 +1756,13 @@ async function ytRequestPlayer(id, c) {
     'Accept-Language': 'en-US,en;q=0.9',
     ...(visitor ? { 'X-Goog-Visitor-Id': visitor } : {}),
   };
-  if (c.clientName === 'WEB_EMBEDDED_PLAYER' || c.clientName === 'MWEB') {
+  if (c.clientName === 'WEB_EMBEDDED_PLAYER' || c.clientName === 'MWEB' || c.clientName === 'WEB') {
     headers.Origin = 'https://www.youtube.com';
     headers.Referer = 'https://www.youtube.com/';
   }
 
   const res = await fetchWithTimeout(
-    'https://www.youtube.com/youtubei/v1/player?key=' + YT_INNERTUBE_KEY + '&prettyPrint=false',
+    'https://www.youtube.com/youtubei/v1/player?key=' + (c.apiKey || YT_INNERTUBE_KEY) + '&prettyPrint=false',
     {
       method: 'POST',
       headers,
