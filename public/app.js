@@ -999,6 +999,19 @@
     setQualityHint(hintHtml);
   }
 
+  function isMobileClient() {
+    var ua = navigator.userAgent || '';
+    if (/Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua)) return true;
+    return !!(window.matchMedia && window.matchMedia('(max-width: 640px)').matches && (navigator.maxTouchPoints || 0) > 1);
+  }
+
+  function ytEmbedHint() {
+    if (isMobileClient()) {
+      return '<strong>手机端站内播放：</strong>YouTube 嵌入播放器使用手机浏览器里的 Google 登录态。请先在本手机浏览器打开 youtube.com 登录 Google 账号（并保持手机网络能访问 YouTube），再回来播放；若仍提示登录，多为手机浏览器拦截了第三方 Cookie：iPhone 请在 设置 → Safari 浏览器 关闭「阻止跨网站跟踪」，安卓请改用 Chrome 并允许第三方 Cookie，不要用微信/QQ 内置浏览器打开。';
+    }
+    return '<strong>站内播放：</strong>使用 YouTube 官方嵌入播放器，沿用浏览器中的 YouTube 登录态，无需跳转即可在站内直接观看。';
+  }
+
   function handlePlayError(seq, err) {
     if (seq !== player.seq) return;
     var item = player.item;
@@ -1224,7 +1237,7 @@
         showEmbed(item, '<strong>站内 1080P 高清：</strong>请 ' + biliLoginButtonHtml() + '（扫码确认），无需跳转 B站即可在站内播放高清画质。未登录时使用官方嵌入播放器。');
       }
     } else {
-      showEmbed(item, '<strong>站内播放：</strong>使用 YouTube 官方嵌入播放器，沿用浏览器中的 YouTube 登录态，无需跳转即可在站内直接观看。');
+      showEmbed(item, ytEmbedHint());
     }
 
     var multi = theater.list.length > 1;

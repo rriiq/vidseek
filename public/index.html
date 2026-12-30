@@ -262,6 +262,7 @@
               <li><strong>API Key 只用于搜索视频</strong>，不包含播放授权。点击 YouTube 视频后，会在站内播放弹层中直接加载 YouTube 官方嵌入播放器，不跳转新页面。</li>
               <li>官方嵌入播放器会沿用你浏览器里已有的 YouTube / Google 登录态（Cookie 由浏览器直连 YouTube 发送，凭据不经过本站服务器），因此已登录的浏览器可直接站内播放高清画质，无需再次输入账号密码。</li>
               <li>若浏览器处于未登录状态或使用了被 YouTube 判定为异常的网络出口，嵌入播放器可能提示「请登录，以便我们确认你不是机器人」。此时在浏览器登录一次自己的 Google 账号（<a href="https://accounts.google.com/" target="_blank" rel="noopener">打开 Google 登录</a>）后刷新页面，即可在站内直接播放。</li>
+              <li><strong>手机端</strong>：嵌入播放器使用手机浏览器自己的 Google 登录态。请先在手机浏览器打开 youtube.com 登录一次（并保持手机网络能访问 YouTube），再回来播放；若仍提示登录，多为手机浏览器拦截了第三方 Cookie（iPhone 在 设置 → Safari 浏览器 关闭「阻止跨网站跟踪」，安卓用 Chrome 并允许第三方 Cookie，不要用微信/QQ 内置浏览器打开）。</li>
               <li>B站视频可在「账号与安全」扫码登录一次，直接站内 DASH 高清播放，全程不跳转。</li>
             </ol>
             <p class="steps-note">服务器密钥建议设置「IP 地址」限制为本站点服务器出口 IP 并仅启用 YouTube Data API v3；若使用「网站来源（HTTP referrer）」限制，Google 会拦截不带 Referer 的服务器请求。</p>
@@ -281,6 +282,6 @@
 
   <script src="vendor/dash.all.min.js" defer></script>
   <script src="vendor/qrcode.js" defer></script>
-  <script src="app.js?v=7" defer></script>
+  <script src="app.js?v=8" defer></script>
 </body>
 </html>
