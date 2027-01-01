@@ -12,10 +12,11 @@
  *  - POST /api/auth/logout
  *  - GET  /api/search?source=bilibili&q=&page=
  *  - GET  /api/youtube?q=&pageToken=
+ *  - GET  /api/yt/playlist?id=     YouTube 视频所属合集（播放列表）与条目列表
  *  - POST /api/bili/qr/start       B 站扫码登录：生成二维码
  *  - GET  /api/bili/qr/poll?key=   B 站扫码登录：轮询状态
  *  - POST /api/bili/logout
- *  - POST /api/bili/play           { bvid, p } 获取站内 DASH 播放会话
+ *  - POST /api/bili/play           { bvid, p } 获取站内 DASH 播放会话（含分P与合集）
  *  - GET  /api/bili/mpd/<token>.mpd?q=  生成 MPD
  *  - GET  /api/bili/stream/<token>/<key>  B 站 CDN 流代理（支持 Range）
  */
@@ -729,13 +730,55 @@ async function biliNavUser(cookie) {
 
 /* ------------------------------- Bilibili：搜索 ------------------------------- */
 
+function biliNormPic(p) {
+  let pic = String(p || '');
+  if (pic.startsWith('//')) pic = 'https:' + pic;
+  if (pic.startsWith('http://')) pic = 'https://' + pic.slice(7);
+  return pic;
+}
+
+// 从 view 接口的 ugc_season 提取「合集」条目（B站合集/列表），最多返回 1000 集
+const BILI_SEASON_MAX = 1000;
+
+function biliSeasonOf(info) {
+  const us = info && info.ugc_season;
+  if (!us || !Array.isArray(us.sections)) return null;
+  const items = [];
+  for (const sec of us.sections) {
+    const eps = Array.isArray(sec && sec.episodes) ? sec.episodes : [];
+    const secTitle = cleanText(sec && sec.title) || '';
+    for (const ep of eps) {
+      const bvid = String((ep && ep.bvid) || '');
+      if (!/^BV[0-9A-Za-z]{8,16}$/.test(bvid)) continue;
+      const arc = (ep && ep.arc) || {};
+      items.push({
+        bvid,
+        p: 1,
+        title: cleanText((ep && ep.title) || arc.title) || '（无标题）',
+        duration: Number(arc.duration) || Number(ep && ep.page && ep.page.duration) || 0,
+        cover: biliNormPic(arc.pic),
+        views: Number(arc.stat && arc.stat.view) || 0,
+        section: secTitle,
+      });
+    }
+  }
+  if (items.length < 2) return null;
+  const total = items.length;
+  const truncated = total > BILI_SEASON_MAX;
+  return {
+    id: Number(us.id) || 0,
+    title: cleanText(us.title) || '合集',
+    total,
+    truncated,
+    items: truncated ? items.slice(0, BILI_SEASON_MAX) : items,
+  };
+}
+
 function mapBiliItem(it) {
   const bvid = String(it.bvid || '');
   if (!/^BV[0-9A-Za-z]{8,16}$/.test(bvid)) return null;
 
-  let pic = String(it.pic || '');
-  if (pic.startsWith('//')) pic = 'https:' + pic;
-  if (pic.startsWith('http://')) pic = 'https://' + pic.slice(7);
+  const pic = biliNormPic(it.pic);
 
   const views = Number(String(it.play ?? 0).replace(/[^\d.]/g, '')) || 0;
   const danmaku = Number(String(it.danmaku ?? it.video_review ?? 0).replace(/[^\d.]/g, '')) || 0;
@@ -1218,6 +1261,7 @@ async function biliPlay(bvidRaw, pageRaw) {
     cover: sess.cover,
     duration: sess.duration,
     pages,
+    season: biliSeasonOf(info),
     video: publicVideo,
     audio: { key: audio.key, codecs: audio.codecs, bandwidth: audio.bandwidth, mime: audio.mime },
     defaultQuality,
@@ -1517,6 +1561,223 @@ async function searchYoutube(q, pageToken, key) {
   };
 }
 
+/* --------------------------- YouTube：合集（播放列表） --------------------------- */
+
+const YT_HTML_HEADERS = {
+  'User-Agent': UA,
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+  'Cache-Control': 'no-cache',
+  'Upgrade-Insecure-Requests': '1',
+};
+
+const YT_PL_TTL = 30 * 60 * 1000;
+const YT_PL_FAIL_TTL = 5 * 60 * 1000;
+const YT_PL_MAX_ITEMS = 500;
+const YT_PL_ID_RE = /^(PL|OL|UU|FL|UULF|UUSH|UULV)[A-Za-z0-9_-]{8,80}$/;
+const ytPlCache = new Map(); // videoId -> { at, data }
+const ytPlItemsCache = new Map(); // playlistId -> { at, data }
+
+function cachePut(map, key, val, max) {
+  map.set(key, val);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
+async function ytFetchHtml(url) {
+  const res = await fetchWithTimeout(url, { headers: YT_HTML_HEADERS, redirect: 'follow' }, 15000);
+  if (!res.ok) return '';
+  return (await res.text()) || '';
+}
+
+// 从 YouTube 页面 HTML 中提取 ytInitialData（大 JSON）
+function ytParseInitialData(html) {
+  if (!html) return null;
+  let i = html.indexOf('var ytInitialData');
+  if (i < 0) i = html.indexOf('ytInitialData');
+  if (i < 0) return null;
+  const eq = html.indexOf('=', i);
+  if (eq < 0) return null;
+  const end = html.indexOf('</script>', eq);
+  if (end < 0) return null;
+  let body = html.slice(eq + 1, end).trim();
+  if (body.endsWith(';')) body = body.slice(0, -1);
+  try {
+    return JSON.parse(body);
+  } catch (_) {
+    return null;
+  }
+}
+
+function ytWalk(o, fn) {
+  if (!o || typeof o !== 'object') return;
+  if (Array.isArray(o)) {
+    for (const v of o) ytWalk(v, fn);
+    return;
+  }
+  if (fn(o) === false) return;
+  for (const k of Object.keys(o)) ytWalk(o[k], fn);
+}
+
+function ytTextOf(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return cleanText(node);
+  if (node.simpleText) return cleanText(node.simpleText);
+  if (Array.isArray(node.runs)) return cleanText(node.runs.map((r) => (r && r.text) || '').join(''));
+  if (node.content) return cleanText(node.content);
+  return '';
+}
+
+// 从 watch 页 ytInitialData 中找出该视频所属的合集（描述信息卡 / 音乐专辑）
+function ytFindPlaylist(data) {
+  let lock = null;
+  let fallback = '';
+  ytWalk(data, (o) => {
+    if (!lock && o.structuredDescriptionPlaylistLockupRenderer) {
+      const r = o.structuredDescriptionPlaylistLockupRenderer;
+      const ep = r.navigationEndpoint && r.navigationEndpoint.watchEndpoint;
+      const pid = String((ep && ep.playlistId) || '');
+      if (YT_PL_ID_RE.test(pid)) {
+        const cnt = parseInt(String((r.videoCountShortText && r.videoCountShortText.simpleText) || '').replace(/[^\d]/g, ''), 10) || 0;
+        lock = {
+          playlistId: pid,
+          title: ytTextOf(r.title) || '',
+          count: cnt,
+          author: ytTextOf(r.shortBylineText).replace(/^来自\s*/, ''),
+        };
+      }
+    }
+    if (!fallback && o.watchPlaylistEndpoint) {
+      const pid = String(o.watchPlaylistEndpoint.playlistId || '');
+      if (YT_PL_ID_RE.test(pid)) fallback = pid;
+    }
+  });
+  if (lock) return lock;
+  if (fallback) return { playlistId: fallback, title: '', count: 0, author: '' };
+  return null;
+}
+
+function ytLockupItem(l) {
+  if (!l || typeof l !== 'object') return null;
+  const id = String(l.contentId || '');
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+  const md = (l.metadata && l.metadata.lockupMetadataViewModel) || {};
+  const title = ytTextOf(md.title) || '';
+  const rows = (md.metadata && md.metadata.contentMetadataViewModel && md.metadata.contentMetadataViewModel.metadataRows) || [];
+  let author = '';
+  const part0 = rows[0] && rows[0].metadataParts && rows[0].metadataParts[0];
+  if (part0 && part0.text && part0.text.content) author = cleanText(part0.text.content);
+  let durationText = '';
+  const ovs = (l.contentImage && l.contentImage.thumbnailViewModel && l.contentImage.thumbnailViewModel.overlays) || [];
+  for (const o of ovs) {
+    const badges = (o && o.thumbnailBottomOverlayViewModel && o.thumbnailBottomOverlayViewModel.badges) || [];
+    for (const b of badges) {
+      const t = b && b.thumbnailBadgeViewModel && b.thumbnailBadgeViewModel.text;
+      if (t && /^\d+(?::\d+)+$/.test(String(t))) {
+        durationText = String(t);
+        break;
+      }
+    }
+    if (durationText) break;
+  }
+  return {
+    id,
+    title: title || '（无标题）',
+    author,
+    cover: 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg',
+    durationText,
+  };
+}
+
+function ytLegacyPlaylistItem(r) {
+  if (!r || typeof r !== 'object') return null;
+  const id = String(r.videoId || '');
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+  return {
+    id,
+    title: ytTextOf(r.title) || '（无标题）',
+    author: ytTextOf(r.shortBylineText),
+    cover: 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg',
+    durationText: ytTextOf(r.lengthText),
+  };
+}
+
+function ytParsePlaylistPage(data) {
+  const items = [];
+  const seen = new Set();
+  const root = (data && data.contents && data.contents.twoColumnBrowseResultsRenderer) || data;
+  ytWalk(root, (o) => {
+    let it = null;
+    if (o.lockupViewModel) it = ytLockupItem(o.lockupViewModel);
+    else if (o.playlistVideoRenderer) it = ytLegacyPlaylistItem(o.playlistVideoRenderer);
+    if (it && !seen.has(it.id)) {
+      seen.add(it.id);
+      items.push(it);
+    }
+  });
+  let title = '';
+  const md = data && data.metadata && data.metadata.playlistMetadataRenderer;
+  if (md && md.title) title = cleanText(md.title);
+  if (!title && data && data.header && data.header.pageHeaderRenderer) title = cleanText(data.header.pageHeaderRenderer.pageTitle || '');
+  return { title, items };
+}
+
+async function ytPlaylistForVideo(videoIdRaw) {
+  const videoId = String(videoIdRaw || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) throw new HttpError(400, 'BAD_VIDEO_ID', '视频编号无效');
+
+  const hit = ytPlCache.get(videoId);
+  if (hit) {
+    const ttl = hit.data && hit.data.found ? YT_PL_TTL : YT_PL_FAIL_TTL;
+    if (Date.now() - hit.at < ttl) return hit.data;
+  }
+
+  const notFound = { found: false };
+  const miss = () => {
+    cachePut(ytPlCache, videoId, { at: Date.now(), data: notFound }, 200);
+    return notFound;
+  };
+
+  let html = '';
+  try {
+    html = await ytFetchHtml('https://www.youtube.com/watch?v=' + encodeURIComponent(videoId) + '&hl=zh-CN&gl=US');
+  } catch (_) {
+    return miss();
+  }
+  const data = html ? ytParseInitialData(html) : null;
+  const pl = data ? ytFindPlaylist(data) : null;
+  if (!pl) return miss();
+
+  let plCached = ytPlItemsCache.get(pl.playlistId);
+  if (!plCached || Date.now() - plCached.at >= YT_PL_TTL) {
+    let plHtml = '';
+    try {
+      plHtml = await ytFetchHtml('https://www.youtube.com/playlist?list=' + encodeURIComponent(pl.playlistId) + '&hl=zh-CN&gl=US');
+    } catch (_) {
+      /* 下面统一按空处理 */
+    }
+    const pd = plHtml ? ytParseInitialData(plHtml) : null;
+    const parsed = pd ? ytParsePlaylistPage(pd) : { title: '', items: [] };
+    plCached = { at: Date.now(), data: parsed };
+    if (parsed.items.length) cachePut(ytPlItemsCache, pl.playlistId, plCached, 60);
+  }
+  const allItems = (plCached.data && plCached.data.items) || [];
+  if (allItems.length < 2) return miss();
+
+  const total = Math.max(Number(pl.count) || 0, allItems.length);
+  const truncated = allItems.length > YT_PL_MAX_ITEMS;
+  const out = {
+    found: true,
+    playlistId: pl.playlistId,
+    title: cleanText((plCached.data && plCached.data.title) || pl.title) || '合集',
+    author: pl.author || '',
+    total,
+    truncated,
+    items: truncated ? allItems.slice(0, YT_PL_MAX_ITEMS) : allItems,
+  };
+  cachePut(ytPlCache, videoId, { at: Date.now(), data: out }, 200);
+  return out;
+}
+
 /* ------------------------------- API 路由 ------------------------------- */
 
 async function handleApi(req, res, url, ip) {
@@ -1674,6 +1935,13 @@ async function handleApi(req, res, url, ip) {
     const key = String(req.headers['x-yt-key'] || '').trim().slice(0, 128) || ENV_YT_KEY;
     if (!key) throw new HttpError(400, 'NO_YT_KEY', '未配置 YouTube API Key');
     const data = await searchYoutube(q, token, key);
+    return sendJson(req, res, 200, data);
+  }
+
+  if (pathname === '/api/yt/playlist') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
+    rateLimit('yt-playlist', ip, 30, 60 * 1000);
+    const data = await ytPlaylistForVideo(url.searchParams.get('id'));
     return sendJson(req, res, 200, data);
   }
 

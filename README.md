@@ -58,14 +58,16 @@ PORT=8080 SITE_PASSWORD=你的密码 node server.js
 | Bilibili 搜索 | 服务端代理 `api.bilibili.com/x/web-interface/search/type`，自动获取匿名 `buvid3` 并在 412 风控时刷新重试，结果缓存 3 分钟 |
 | YouTube 搜索 | 服务端代理官方 `YouTube Data API v3`（`search.list` + `videos.list`），Key 由前端请求头 `x-yt-key` 传入或环境变量提供（在后台「YouTube 设置」中填写，仅存浏览器 localStorage） |
 | B站扫码登录 | 管理员后台展示二维码（`passport-login/web/qrcode/generate`），每 2 秒轮询确认状态；成功后提取 `SESSDATA` 等 Cookie，AES-256-GCM 加密落盘到 `data/bili.enc` |
-| B站站内高清播放 | `x/web-interface/view` + `x/player/playurl`（DASH/fMP4）→ 服务端生成单 Representation 的 MPD（`SegmentBase` + `sidx` 解析）→ 前端 dash.js 播放，音视频流经同源代理转发且支持 Range 拖动；可在播放器下方切换清晰度 |
+| B站站内高清播放 | `x/web-interface/view` + `x/player/playurl`（DASH/fMP4）→ 服务端生成单 Representation 的 MPD（`SegmentBase` + `sidx` 解析）→ 前端 dash.js 播放，音视频流经同源代理转发且支持 Range 拖动；可在播放器下方切换清晰度，并自动记住上次选择的清晰度 |
 | YouTube 播放 | 站内播放弹层加载 `www.youtube.com/embed`（附 `origin` 参数）官方嵌入播放器：浏览器直连 YouTube 并携带已登录的 Google/YouTube Cookie（不经过本站服务器），因此无需跳转即可站内高清播放；API Key 仅用于搜索 |
+| 合集 / 选集 | 播放弹层内展示合集面板：B站读取 `view` 接口的 `ugc_season`（合集）与 `pages`（分P），多 P 与合集同时存在时分两组展示；YouTube 由服务端抓取 watch 页 `ytInitialData` 找到所属播放列表，再抓取 playlist 页解析条目（`GET /api/yt/playlist?id=`）。点击条目即可切换播放，支持「自动连播」开关（记住偏好）；B站切集后沿用已选清晰度，YouTube 嵌入地址自动附带 `list` 参数启用原生连播并通过 IFrame API 同步高亮 |
 | 分页 | 「加载更多」：B站按页翻页，YouTube 按 `nextPageToken` 翻页 |
 
 ### 画质说明
 
 - B站扫码登录后通常可选 **1080P 高清**；1080P+ / 1080P60 / 4K / HDR 等属于大会员权益，以 B站账号实际返回为准。
-- 清晰度按钮由 B站接口返回的可用画质列表动态生成；优先选择兼容性最好的 AVC 编码，必要时回退 HEVC / AV1。
+- 清晰度按钮由 B站接口返回的可用画质列表动态生成；优先选择兼容性最好的 AVC 编码，必要时回退 HEVC / AV1。用户选择的清晰度保存在浏览器 `localStorage`（`vidseek.quality`），切换合集/分P或换视频时若该视频支持则自动沿用，否则回退 1080P/最高可用。
+- YouTube 嵌入播放器的清晰度由其内部自适应决定，本站画质栏显示当前清晰度（如 1080P/720P/360P）作为参考，切换请在播放器右下角齿轮设置中选择（嵌入播放器最高 1080P）。
 - 若某视频为充电专属、付费、地区限制或禁止播放，站内播放会提示原因并自动回退到官方嵌入播放器。
 - 弹幕目前不走站内 DASH 播放器（播放器不提供「在原站打开」和「复制链接」入口）。
 

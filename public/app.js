@@ -76,6 +76,13 @@
   var qualityOptions = $('#quality-options');
   var qualityTip = $('#quality-tip');
 
+  var collectionEl = $('#collection');
+  var collectionToggle = $('#collection-toggle');
+  var collectionTitle = $('#collection-title');
+  var collectionCount = $('#collection-count');
+  var collectionBody = $('#collection-body');
+  var collectionAuto = $('#collection-auto');
+
   var btnAdmin = $('#btn-admin');
   var adminEl = $('#admin');
   var adminTabs = adminEl.querySelectorAll('.admin-tabs [data-tab]');
@@ -218,7 +225,7 @@
     seq: 0
   };
 
-  var theater = { list: [], index: -1 };
+  var theater = { list: [], index: -1, item: null };
   var lastFocus = null;
 
   // B站登录态与站内播放器状态
@@ -226,8 +233,17 @@
   var qr = { key: '', timer: null, seq: 0 };
   var player = {
     dash: null, token: '', seq: 0, quality: '', videoList: [],
-    item: null, mode: 'embed', source: '', mpdBase: '/api/bili/mpd/'
+    item: null, mode: 'embed', source: '', mpdBase: '/api/bili/mpd/', page: 1, playlistId: ''
   };
+  // 合集 / 选集（B站分P、B站合集、YouTube 播放列表）
+  var collection = {
+    source: '', kind: '', title: '', playlistId: '', items: [], current: -1,
+    seq: 0, total: 0, truncated: false, collapsed: false
+  };
+  var ytStarted = false;
+  var ytHasList = false; // 当前嵌入地址是否已带 list 参数（由 YouTube 原生连播接管）
+  var LS_AUTO = 'vidseek.autoNext';
+  var LS_QUALITY = 'vidseek.quality'; // 记住用户在 B站站内播放时选择的清晰度
 
   function isBusy() { return state.bili.loading || state.yt.loading; }
 
@@ -984,6 +1000,10 @@
     player.mode = 'embed';
     player.source = '';
     player.mpdBase = '/api/bili/mpd/';
+    player.page = 1;
+    player.playlistId = '';
+    ytStarted = false;
+    ytHasList = false;
   }
 
   function showEmbed(item, hintHtml) {
@@ -992,11 +1012,372 @@
     playerNative.hidden = true;
     theaterFrame.hidden = false;
     var src = item.embed;
+    ytHasList = item.source === 'youtube' && !!player.playlistId;
     if (item.source === 'youtube') {
       src += '&origin=' + encodeURIComponent(location.origin);
+      if (player.playlistId) src += '&list=' + encodeURIComponent(player.playlistId);
+      src += '&enablejsapi=1';
     }
+    ytStarted = false;
     theaterFrame.src = src;
+    if (item.source === 'youtube') renderYtQualityBar();
     setQualityHint(hintHtml);
+    setTimeout(ytHandshake, 900);
+  }
+
+  // YouTube 嵌入播放器的清晰度由播放器内部设置控制，这里只展示当前清晰度与切换提示
+  function renderYtQualityBar() {
+    qualityBar.hidden = false;
+    qualityOptions.replaceChildren();
+    var chip = document.createElement('span');
+    chip.className = 'quality-only';
+    chip.textContent = '自动';
+    qualityOptions.appendChild(chip);
+    qualityTip.textContent = '清晰度可在播放器右下角齿轮设置中切换（嵌入播放器最高 1080P）';
+  }
+
+  function ytQualityLabel(q) {
+    var map = {
+      highres: '4K', hd2160: '2160P', hd1440: '1440P', hd1080: '1080P', hd720: '720P',
+      large: '480P', medium: '360P', small: '240P', tiny: '144P'
+    };
+    return map[String(q || '')] || '';
+  }
+
+  function setYtQualityChip(q) {
+    var label = ytQualityLabel(q);
+    if (!label) return;
+    var chip = qualityOptions.querySelector('.quality-only');
+    if (chip) chip.textContent = label;
+  }
+
+  // 通知 YouTube 嵌入播放器开始上报状态（用于自动连播与同步合集高亮）
+  function ytHandshake() {
+    if (player.mode !== 'embed' || !player.item || player.item.source !== 'youtube') return;
+    if (theaterFrame.hidden || !theaterFrame.src || theaterFrame.src === 'about:blank') return;
+    try {
+      theaterFrame.contentWindow.postMessage(
+        JSON.stringify({ event: 'listening', id: 'vidseek', channel: 'widget' }),
+        'https://www.youtube.com'
+      );
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ---------- 合集 / 选集 ---------- */
+
+  function resetCollection() {
+    collection.seq++;
+    collection.source = '';
+    collection.kind = '';
+    collection.title = '';
+    collection.playlistId = '';
+    collection.items = [];
+    collection.current = -1;
+    collection.total = 0;
+    collection.truncated = false;
+    player.playlistId = '';
+    collectionEl.hidden = true;
+    collectionBody.replaceChildren();
+    collectionTitle.textContent = '';
+    collectionCount.textContent = '';
+  }
+
+  function collectionDuration(it) {
+    if (it.durationText) return it.durationText;
+    return it.duration ? fmtSeconds(it.duration) : '';
+  }
+
+  function renderCollection() {
+    if (!collection.items.length) {
+      collectionEl.hidden = true;
+      return;
+    }
+    collectionEl.hidden = false;
+    collectionEl.classList.toggle('collapsed', collection.collapsed);
+    collectionToggle.setAttribute('aria-expanded', collection.collapsed ? 'false' : 'true');
+    collectionTitle.textContent = collection.title || '合集';
+    collectionTitle.title = collection.title || '';
+    var unit = collection.kind === 'pages' ? ' P' : ' 集';
+    var countText = '共 ' + (collection.total || collection.items.length) + unit;
+    if (collection.truncated) countText += ' · 仅显示前 ' + collection.items.length + ' 集';
+    collectionCount.textContent = countText;
+
+    var frag = document.createDocumentFragment();
+    var lastGroup = null;
+    collection.items.forEach(function (it, idx) {
+      var group = it.group || '';
+      if (group && group !== lastGroup) {
+        var gh = document.createElement('div');
+        gh.className = 'collection-group';
+        gh.textContent = group;
+        frag.appendChild(gh);
+      }
+      if (group) lastGroup = group;
+
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'collection-item' + (idx === collection.current ? ' active' : '');
+      btn.dataset.idx = String(idx);
+      btn.title = it.title || '';
+      if (idx === collection.current) btn.setAttribute('aria-current', 'true');
+      btn.addEventListener('click', function () { selectCollectionItem(idx); });
+
+      var num = document.createElement('span');
+      num.className = 'ci-num';
+      num.textContent = it.num != null ? String(it.num) : String(idx + 1);
+      btn.appendChild(num);
+
+      var main = document.createElement('span');
+      main.className = 'ci-main';
+      var t = document.createElement('span');
+      t.className = 'ci-title';
+      t.textContent = it.title || '（无标题）';
+      main.appendChild(t);
+      var sub = [];
+      if (it.author) sub.push(it.author);
+      if (sub.length) {
+        var m = document.createElement('span');
+        m.className = 'ci-meta';
+        m.textContent = sub.join(' · ');
+        main.appendChild(m);
+      }
+      btn.appendChild(main);
+
+      if (idx === collection.current) {
+        var playing = document.createElement('span');
+        playing.className = 'ci-playing';
+        playing.textContent = '播放中';
+        btn.appendChild(playing);
+      }
+      var dur = collectionDuration(it);
+      if (dur) {
+        var d = document.createElement('span');
+        d.className = 'ci-dur';
+        d.textContent = dur;
+        btn.appendChild(d);
+      }
+      frag.appendChild(btn);
+    });
+    collectionBody.replaceChildren(frag);
+
+    // 将当前项滚动到列表可见区域（不影响外层弹层滚动）
+    var active = collectionBody.querySelector('.collection-item.active');
+    if (active) {
+      var top = active.offsetTop - 34;
+      var bottom = active.offsetTop + active.offsetHeight + 8;
+      if (top < collectionBody.scrollTop) collectionBody.scrollTop = Math.max(0, top);
+      else if (bottom > collectionBody.scrollTop + collectionBody.clientHeight) {
+        collectionBody.scrollTop = bottom - collectionBody.clientHeight;
+      }
+    }
+  }
+
+  // B站：由 /api/bili/play 返回的 pages（分P）与 season（合集）构建选集面板
+  function applyBiliCollection(data) {
+    var curBvid = String(data.bvid || '');
+    var curPage = Number(data.page) || 1;
+    var pages = Array.isArray(data.pages) ? data.pages : [];
+    var season = data.season && Array.isArray(data.season.items) && data.season.items.length > 1 ? data.season : null;
+    var items = [];
+    var kind = '';
+    var title = '';
+    var total = 0;
+    var truncated = false;
+
+    if (season) {
+      kind = 'season';
+      title = season.title || '合集';
+      total = Number(season.total) || season.items.length;
+      truncated = Boolean(season.truncated);
+      var secs = {};
+      season.items.forEach(function (ep) { if (ep.section) secs[ep.section] = 1; });
+      var multiSec = Object.keys(secs).length > 1;
+      var hasPages = pages.length > 1;
+      if (hasPages) {
+        pages.forEach(function (p) {
+          items.push({
+            bvid: curBvid, page: Number(p.page) || 1, num: Number(p.page) || 1,
+            title: p.part || ('第 ' + p.page + ' P'), duration: Number(p.duration) || 0,
+            group: '当前视频分P（共 ' + pages.length + ' P）'
+          });
+        });
+      }
+      var fallbackGroup = hasPages ? (season.title || '合集') : '';
+      season.items.forEach(function (ep, i) {
+        items.push({
+          bvid: ep.bvid,
+          page: 1,
+          num: i + 1,
+          title: ep.title || '（无标题）',
+          duration: Number(ep.duration) || 0,
+          cover: ep.cover || '',
+          views: Number(ep.views) || 0,
+          group: multiSec ? (ep.section || fallbackGroup) : fallbackGroup
+        });
+      });
+    } else if (pages.length > 1) {
+      kind = 'pages';
+      title = '选集';
+      total = pages.length;
+      pages.forEach(function (p) {
+        items.push({
+          bvid: curBvid, page: Number(p.page) || 1, num: Number(p.page) || 1,
+          title: p.part || ('第 ' + p.page + ' P'), duration: Number(p.duration) || 0
+        });
+      });
+    }
+
+    if (!items.length) {
+      resetCollection();
+      return;
+    }
+
+    var cur = -1;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].bvid === curBvid && (items[i].page || 1) === curPage) { cur = i; break; }
+    }
+    if (cur < 0) {
+      for (var j = 0; j < items.length; j++) {
+        if (items[j].bvid === curBvid) { cur = j; break; }
+      }
+    }
+
+    collection.source = 'bilibili';
+    collection.kind = kind;
+    collection.title = title;
+    collection.playlistId = '';
+    collection.items = items;
+    collection.current = cur;
+    collection.total = total;
+    collection.truncated = truncated;
+    renderCollection();
+  }
+
+  // YouTube：异步获取视频所属合集（播放列表）
+  function loadYtCollection(item, seq) {
+    var cseq = ++collection.seq;
+    apiJson('/api/yt/playlist?id=' + encodeURIComponent(item.id), { headers: { Accept: 'application/json' } })
+      .then(function (r) {
+        if (seq !== player.seq || cseq !== collection.seq) return;
+        if (player.item !== item) return;
+        if (!r.res.ok || !r.data || !r.data.found) return;
+        var d = r.data;
+        if (!Array.isArray(d.items) || d.items.length < 2) return;
+        var items = d.items.map(function (x) {
+          return {
+            source: 'youtube',
+            id: x.id,
+            key: 'youtube:' + x.id,
+            title: x.title || '（无标题）',
+            author: x.author || item.author || '',
+            cover: x.cover || '',
+            durationText: x.durationText || '',
+            embed: 'https://www.youtube.com/embed/' + x.id + '?rel=0&modestbranding=1&playsinline=1'
+          };
+        });
+        var cur = -1;
+        items.forEach(function (x, i) { if (x.id === item.id) cur = i; });
+        collection.source = 'youtube';
+        collection.kind = 'yt';
+        collection.title = d.title || '合集';
+        collection.playlistId = d.playlistId || '';
+        collection.items = items;
+        collection.current = cur;
+        collection.total = Number(d.total) || items.length;
+        collection.truncated = Boolean(d.truncated);
+        player.playlistId = collection.playlistId;
+        renderCollection();
+        // 若用户尚未开始播放且嵌入地址还没带 list 参数，重新加载一次以启用 YouTube 原生合集连播
+        if (collection.playlistId && player.mode === 'embed' && player.item === item && !ytStarted && !ytHasList) {
+          showEmbed(item, ytEmbedHint());
+        }
+      })
+      .catch(function () { /* 无合集或获取失败不影响播放 */ });
+  }
+
+  function selectCollectionItem(idx) {
+    var it = collection.items[idx];
+    if (!it || idx === collection.current) return;
+    if (collection.kind === 'bilibili' || collection.kind === 'season' || collection.kind === 'pages') {
+      if (player.item && it.bvid === player.item.id) {
+        collection.current = idx;
+        renderCollection();
+        startNativePlay(player.item, it.page || 1);
+      } else {
+        collection.current = idx;
+        renderCollection();
+        playTheaterItem({
+          source: 'bilibili',
+          id: it.bvid,
+          key: 'bilibili:' + it.bvid,
+          title: it.title || '（无标题）',
+          author: (player.item && player.item.author) || '',
+          cover: it.cover || '',
+          views: Number(it.views) || 0,
+          duration: Number(it.duration) || 0,
+          date: '',
+          danmaku: 0
+        });
+      }
+      return;
+    }
+    if (collection.kind === 'yt') {
+      collection.current = idx;
+      renderCollection();
+      playTheaterItem(it);
+    }
+  }
+
+  function playCollectionNext() {
+    if (!collectionAuto.checked) return;
+    if (!collection.items.length) return;
+    if (collection.current < 0 || collection.current + 1 >= collection.items.length) return;
+    selectCollectionItem(collection.current + 1);
+  }
+
+  function onTheaterVideoEnded() {
+    if (player.mode !== 'native') return;
+    if (collection.kind !== 'bilibili' && collection.kind !== 'season' && collection.kind !== 'pages') return;
+    playCollectionNext();
+  }
+
+  // 接收 YouTube 嵌入播放器上报的播放状态
+  function onYoutubeMessage(e) {
+    if (!/^https:\/\/www\.youtube(-nocookie)?\.com$/.test(String(e.origin || ''))) return;
+    if (player.mode !== 'embed' || !player.item || player.item.source !== 'youtube') return;
+    var d = e.data;
+    if (typeof d === 'string') {
+      try { d = JSON.parse(d); } catch (err) { return; }
+    }
+    if (!d || typeof d !== 'object') return;
+    if (d.event === 'onStateChange') {
+      var st = d.info;
+      if (st === 1 || st === 2 || st === 3) ytStarted = true;
+      if (st === 0) {
+        ytStarted = false;
+        if (!ytHasList) playCollectionNext();
+      }
+      return;
+    }
+    if (d.event === 'infoDelivery' && d.info && typeof d.info === 'object') {
+      var info = d.info;
+      if (info.playerState === 1 || (Number(info.currentTime) || 0) > 0.5) ytStarted = true;
+      var qNow = info.playbackQuality || info.quality || '';
+      if (qNow) setYtQualityChip(qNow);
+      var vid = info.videoData && info.videoData.video_id;
+      if (vid && collection.kind === 'yt' && player.item && vid !== player.item.id) {
+        var idx = -1;
+        collection.items.forEach(function (x, i) { if (x.id === vid) idx = i; });
+        if (idx >= 0) {
+          collection.current = idx;
+          var ni = collection.items[idx];
+          player.item = ni;
+          theater.item = ni;
+          renderTheaterHead(ni);
+          renderCollection();
+        }
+      }
+    }
   }
 
   function isMobileClient() {
@@ -1052,7 +1433,7 @@
     }
     qualityTip.textContent = player.source === 'youtube'
       ? '清晰度由 YouTube 公开视频流决定，无需登录'
-      : '清晰度由 B站账号权限决定';
+      : '清晰度由 B站账号权限决定，会自动记住你的选择';
   }
 
   function initDash(seq, qKey, startTime, stayPaused) {
@@ -1125,14 +1506,17 @@
       b.classList.toggle('active', b.dataset.q === key);
     });
     initDash(seq, key, t, wasPaused);
+    lsSet(LS_QUALITY, key);
     toast('已切换至 ' + (desc || key));
   }
 
-  function startNativePlay(item) {
+  function startNativePlay(item, page) {
     var seq = ++player.seq;
+    var p = Math.max(1, parseInt(page, 10) || 1);
     player.mode = 'native';
     player.source = 'bilibili';
     player.item = item;
+    player.page = p;
     theaterFrame.hidden = true;
     theaterFrame.src = 'about:blank';
     playerNative.hidden = false;
@@ -1144,7 +1528,7 @@
     apiJson('/api/bili/play', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ bvid: item.id, p: 1 })
+      body: JSON.stringify({ bvid: item.id, p: p })
     }).then(function (r) {
       if (seq !== player.seq) return;
       var code = r.data && r.data.error && r.data.error.code;
@@ -1154,9 +1538,15 @@
         throw err;
       }
       player.token = r.data.token;
+      player.page = Number(r.data.page) || p;
       player.videoList = r.data.video || [];
-      var qKey = r.data.defaultQuality || (player.videoList[0] && player.videoList[0].key);
+      applyBiliCollection(r.data);
+      var keys = player.videoList.map(function (v) { return v.key; });
+      var savedQ = lsGet(LS_QUALITY);
+      var qKey = (savedQ && keys.indexOf(savedQ) >= 0) ? savedQ
+        : (r.data.defaultQuality || (player.videoList[0] && player.videoList[0].key));
       if (!qKey) throw new Error('没有可用的清晰度');
+      player.quality = qKey;
       renderQualityOptions();
       setQualityHint('<strong>站内高清播放：</strong>正在加载视频，可在上方切换清晰度。画质取决于 B站账号权限（1080P+ / 4K 等可能需要大会员）。');
       initDash(seq, qKey, 0, false);
@@ -1165,6 +1555,7 @@
       if (err && err.code === 'BILI_NOT_LOGGED_IN') {
         setBiliState({ loggedIn: false, user: null });
         teardownPlayer();
+        resetCollection();
         showEmbed(item, '<strong>B站登录已失效：</strong>请 ' + biliLoginButtonHtml() + ' 后，在站内播放 1080P 高清画质。');
         openAdmin('accounts');
         return;
@@ -1180,18 +1571,21 @@
       theater.list = [item];
       theater.index = 0;
     }
+    resetCollection();
+    theater.item = item;
     fillTheater();
     openModal(theaterEl);
   }
 
-  function fillTheater() {
-    var item = theater.list[theater.index];
+  function playTheaterItem(item) {
     if (!item) return;
+    theater.item = item;
+    fillTheater();
+  }
 
-    teardownPlayer();
-    player.item = item;
-    theaterTitle.textContent = item.title;
-    theaterTitle.title = item.title;
+  function renderTheaterHead(item) {
+    theaterTitle.textContent = item.title || '（无标题）';
+    theaterTitle.title = item.title || '';
     theaterSrc.textContent = item.source === 'bilibili' ? 'Bilibili' : 'YouTube';
     theaterSrc.className = 'src-badge ' + (item.source === 'bilibili' ? 'bili' : 'yt');
 
@@ -1229,15 +1623,42 @@
       dt.appendChild(dtt);
       theaterMeta.appendChild(dt);
     }
+  }
+
+  function fillTheater() {
+    var item = theater.item || theater.list[theater.index];
+    if (!item) return;
+    theater.item = item;
+
+    // 若切换的是当前合集内的条目，保留合集面板与列表参数
+    var keepCollection = collection.items.length > 0 && collection.items.some(function (x) {
+      return x.bvid ? (x.bvid === item.id && (x.page || 1) === 1) : (x.id === item.id);
+    });
+    var keepPid = keepCollection && collection.kind === 'yt' ? (collection.playlistId || '') : '';
+
+    teardownPlayer();
+    if (!keepCollection) resetCollection();
+    player.playlistId = keepPid;
+    player.item = item;
+    renderTheaterHead(item);
 
     if (item.source === 'bilibili') {
       if (biliState.loggedIn) {
-        startNativePlay(item);
+        startNativePlay(item, 1);
       } else {
         showEmbed(item, '<strong>站内 1080P 高清：</strong>请 ' + biliLoginButtonHtml() + '（扫码确认），无需跳转 B站即可在站内播放高清画质。未登录时使用官方嵌入播放器。');
       }
     } else {
-      showEmbed(item, ytEmbedHint());
+      if (keepCollection && collection.kind === 'yt') {
+        // 同一合集内切换：更新高亮，嵌入地址带上 list 参数
+        collection.current = -1;
+        collection.items.forEach(function (x, i) { if (x.id === item.id) collection.current = i; });
+        renderCollection();
+        showEmbed(item, ytEmbedHint());
+      } else {
+        showEmbed(item, ytEmbedHint());
+        loadYtCollection(item, player.seq);
+      }
     }
 
     var multi = theater.list.length > 1;
@@ -1249,11 +1670,13 @@
     var n = theater.list.length;
     if (n < 2) return;
     theater.index = (theater.index + delta + n) % n;
+    theater.item = theater.list[theater.index];
     fillTheater();
   }
 
   function closeTheater() {
     teardownPlayer();
+    resetCollection();
     closeModal(theaterEl);
   }
 
@@ -1380,6 +1803,20 @@
 
     theaterPrev.addEventListener('click', function () { stepTheater(-1); });
     theaterNext.addEventListener('click', function () { stepTheater(1); });
+
+    collectionToggle.addEventListener('click', function () {
+      collection.collapsed = !collection.collapsed;
+      collectionEl.classList.toggle('collapsed', collection.collapsed);
+      collectionToggle.setAttribute('aria-expanded', collection.collapsed ? 'false' : 'true');
+    });
+    collectionAuto.checked = lsGet(LS_AUTO) !== '0';
+    collectionAuto.addEventListener('change', function () {
+      lsSet(LS_AUTO, collectionAuto.checked ? '' : '0');
+      toast(collectionAuto.checked ? '已开启自动连播' : '已关闭自动连播');
+    });
+    theaterVideo.addEventListener('ended', onTheaterVideoEnded);
+    window.addEventListener('message', onYoutubeMessage);
+    theaterFrame.addEventListener('load', ytHandshake);
 
     document.querySelectorAll('[data-close]').forEach(function (el) {
       el.addEventListener('click', function () {

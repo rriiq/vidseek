@@ -7,7 +7,7 @@
   <meta name="description" content="VidSeek：同时搜索 B站 与 YouTube 的视频。B站扫码登录后在站内直接播放 1080P 高清画质，YouTube 使用官方播放器。" />
   <title>VidSeek · B站 &amp; YouTube 视频搜索</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
 </head>
 <body>
 
@@ -166,6 +166,22 @@
         <div class="theater-meta" id="theater-meta"></div>
       </div>
 
+      <div class="collection" id="collection" hidden>
+        <div class="collection-head">
+          <button type="button" class="collection-toggle" id="collection-toggle" aria-expanded="true" aria-controls="collection-body">
+            <span class="ico" data-icon="layers"></span>
+            <span class="collection-title" id="collection-title"></span>
+            <span class="collection-count" id="collection-count"></span>
+            <span class="ico collection-caret" data-icon="chevron-right"></span>
+          </button>
+          <label class="collection-auto" title="当前视频播放结束后自动播放合集的下一集">
+            <input type="checkbox" id="collection-auto" checked />
+            <span>自动连播</span>
+          </label>
+        </div>
+        <div class="collection-body" id="collection-body"></div>
+      </div>
+
       <p class="quality-hint" id="theater-quality"></p>
     </div>
   </div>
@@ -282,6 +298,6 @@
 
   <script src="vendor/dash.all.min.js" defer></script>
   <script src="vendor/qrcode.js" defer></script>
-  <script src="app.js?v=8" defer></script>
+  <script src="app.js?v=9" defer></script>
 </body>
 </html>
