@@ -60,6 +60,7 @@
   var toastEl = $('#toast');
 
   var theaterEl = $('#theater');
+  var theaterPanel = theaterEl.querySelector('.theater-panel');
   var theaterFrame = $('#theater-frame');
   var theaterTitle = $('#theater-title');
   var theaterSrc = $('#theater-src');
@@ -1077,6 +1078,7 @@
     collection.truncated = false;
     player.playlistId = '';
     collectionEl.hidden = true;
+    theaterPanel.classList.remove('has-collection');
     collectionBody.replaceChildren();
     collectionTitle.textContent = '';
     collectionCount.textContent = '';
@@ -1093,6 +1095,7 @@
       return;
     }
     collectionEl.hidden = false;
+    theaterPanel.classList.add('has-collection');
     collectionEl.classList.toggle('collapsed', collection.collapsed);
     collectionToggle.setAttribute('aria-expanded', collection.collapsed ? 'false' : 'true');
     collectionTitle.textContent = collection.title || '合集';
