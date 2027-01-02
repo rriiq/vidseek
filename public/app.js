@@ -242,7 +242,7 @@
     seq: 0, total: 0, truncated: false, collapsed: false
   };
   var ytStarted = false;
-  var ytHasList = false; // 当前嵌入地址是否已带 list 参数（由 YouTube 原生连播接管）
+  var ytPlPending = null; // 待加载的 YouTube 合集（等视频起播后再请求，避免拖慢起播）
   var LS_AUTO = 'vidseek.autoNext';
   var LS_QUALITY = 'vidseek.quality'; // 记住用户在 B站站内播放时选择的清晰度
 
@@ -1004,7 +1004,10 @@
     player.page = 1;
     player.playlistId = '';
     ytStarted = false;
-    ytHasList = false;
+    if (ytPlPending) {
+      clearTimeout(ytPlPending.timer);
+      ytPlPending = null;
+    }
   }
 
   function showEmbed(item, hintHtml) {
@@ -1013,11 +1016,8 @@
     playerNative.hidden = true;
     theaterFrame.hidden = false;
     var src = item.embed;
-    ytHasList = item.source === 'youtube' && !!player.playlistId;
     if (item.source === 'youtube') {
-      src += '&origin=' + encodeURIComponent(location.origin);
-      if (player.playlistId) src += '&list=' + encodeURIComponent(player.playlistId);
-      src += '&enablejsapi=1';
+      src += '&origin=' + encodeURIComponent(location.origin) + '&enablejsapi=1';
     }
     ytStarted = false;
     theaterFrame.src = src;
@@ -1288,14 +1288,31 @@
         collection.current = cur;
         collection.total = Number(d.total) || items.length;
         collection.truncated = Boolean(d.truncated);
-        player.playlistId = collection.playlistId;
         renderCollection();
-        // 若用户尚未开始播放且嵌入地址还没带 list 参数，重新加载一次以启用 YouTube 原生合集连播
-        if (collection.playlistId && player.mode === 'embed' && player.item === item && !ytStarted && !ytHasList) {
-          showEmbed(item, ytEmbedHint());
-        }
       })
       .catch(function () { /* 无合集或获取失败不影响播放 */ });
+  }
+
+  // 等视频起播后再请求合集，避免与首帧加载争抢资源；2.5 秒兜底防止播放器不回报状态
+  function scheduleYtCollection(item, seq) {
+    if (ytPlPending) clearTimeout(ytPlPending.timer);
+    var p = { item: item, seq: seq, done: false, timer: 0 };
+    ytPlPending = p;
+    p.timer = setTimeout(function () {
+      if (p.done) return;
+      p.done = true;
+      if (ytPlPending === p) ytPlPending = null;
+      if (seq === player.seq && player.item === item) loadYtCollection(item, seq);
+    }, 2500);
+  }
+
+  function maybeStartYtCollection() {
+    var p = ytPlPending;
+    if (!p || p.done || !ytStarted) return;
+    p.done = true;
+    clearTimeout(p.timer);
+    if (ytPlPending === p) ytPlPending = null;
+    if (p.seq === player.seq && player.item === p.item) loadYtCollection(p.item, p.seq);
   }
 
   function selectCollectionItem(idx) {
@@ -1355,16 +1372,19 @@
     if (!d || typeof d !== 'object') return;
     if (d.event === 'onStateChange') {
       var st = d.info;
-      if (st === 1 || st === 2 || st === 3) ytStarted = true;
+      if (st === 1 || st === 2 || st === 3) { ytStarted = true; maybeStartYtCollection(); }
       if (st === 0) {
         ytStarted = false;
-        if (!ytHasList) playCollectionNext();
+        playCollectionNext();
       }
       return;
     }
     if (d.event === 'infoDelivery' && d.info && typeof d.info === 'object') {
       var info = d.info;
-      if (info.playerState === 1 || (Number(info.currentTime) || 0) > 0.5) ytStarted = true;
+      if (info.playerState === 1 || (Number(info.currentTime) || 0) > 0.5) {
+        ytStarted = true;
+        maybeStartYtCollection();
+      }
       var qNow = info.playbackQuality || info.quality || '';
       if (qNow) setYtQualityChip(qNow);
       var vid = info.videoData && info.videoData.video_id;
@@ -1543,7 +1563,6 @@
       player.token = r.data.token;
       player.page = Number(r.data.page) || p;
       player.videoList = r.data.video || [];
-      applyBiliCollection(r.data);
       var keys = player.videoList.map(function (v) { return v.key; });
       var savedQ = lsGet(LS_QUALITY);
       var qKey = (savedQ && keys.indexOf(savedQ) >= 0) ? savedQ
@@ -1553,6 +1572,10 @@
       renderQualityOptions();
       setQualityHint('<strong>站内高清播放：</strong>正在加载视频，可在上方切换清晰度。画质取决于 B站账号权限（1080P+ / 4K 等可能需要大会员）。');
       initDash(seq, qKey, 0, false);
+      // 合集列表可能多达上千项，延后到起播后再渲染，避免阻塞首帧
+      setTimeout(function () {
+        if (seq === player.seq) applyBiliCollection(r.data);
+      }, 0);
     }).catch(function (err) {
       if (seq !== player.seq) return;
       if (err && err.code === 'BILI_NOT_LOGGED_IN') {
@@ -1660,7 +1683,7 @@
         showEmbed(item, ytEmbedHint());
       } else {
         showEmbed(item, ytEmbedHint());
-        loadYtCollection(item, player.seq);
+        scheduleYtCollection(item, player.seq);
       }
     }
 

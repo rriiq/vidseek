@@ -1584,7 +1584,7 @@ function cachePut(map, key, val, max) {
 }
 
 async function ytFetchHtml(url) {
-  const res = await fetchWithTimeout(url, { headers: YT_HTML_HEADERS, redirect: 'follow' }, 15000);
+  const res = await fetchWithTimeout(url, { headers: YT_HTML_HEADERS, redirect: 'follow' }, 10000);
   if (!res.ok) return '';
   return (await res.text()) || '';
 }
